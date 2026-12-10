@@ -95,7 +95,7 @@ func parseOperation(l *common.Lexer, opType ast.OperationType) *ast.OperationDef
 		}
 		l.ConsumeToken(')')
 	}
-	op.Directives = common.ParseDirectives(l)
+	op.Directives = common.ParseDirectives(l, false)
 	op.Selections = parseSelectionSet(l)
 	return op
 }
@@ -103,14 +103,20 @@ func parseOperation(l *common.Lexer, opType ast.OperationType) *ast.OperationDef
 func parseFragment(l *common.Lexer) *ast.FragmentDefinition {
 	f := &ast.FragmentDefinition{}
 	f.Name = l.ConsumeIdentWithLoc()
+	if f.Name.Name == "on" {
+		l.SyntaxErrorAt(`fragment name cannot be "on"`, f.Name.Loc)
+	}
 	l.ConsumeKeyword("on")
 	f.On = ast.TypeName{Ident: l.ConsumeIdentWithLoc()}
-	f.Directives = common.ParseDirectives(l)
+	f.Directives = common.ParseDirectives(l, false)
 	f.Selections = parseSelectionSet(l)
 	return f
 }
 
 func parseSelectionSet(l *common.Lexer) []ast.Selection {
+	l.Descend()
+	defer l.Ascend()
+
 	var sels []ast.Selection
 	l.ConsumeToken('{')
 	sels = append(sels, parseSelection(l))
@@ -137,9 +143,9 @@ func parseFieldDef(l *common.Lexer) *ast.Field {
 		f.Name = l.ConsumeIdentWithLoc()
 	}
 	if l.Peek() == '(' {
-		f.Arguments = common.ParseArgumentList(l)
+		f.Arguments = common.ParseArgumentList(l, false)
 	}
-	f.Directives = common.ParseDirectives(l)
+	f.Directives = common.ParseDirectives(l, false)
 	if l.Peek() == '{' {
 		f.SelectionSetLoc = l.Location()
 		f.SelectionSet = parseSelectionSet(l)
@@ -161,12 +167,12 @@ func parseSpread(l *common.Lexer) ast.Selection {
 				Name: ident,
 				Loc:  loc,
 			}
-			fs.Directives = common.ParseDirectives(l)
+			fs.Directives = common.ParseDirectives(l, false)
 			return fs
 		}
 		f.On = ast.TypeName{Ident: l.ConsumeIdentWithLoc()}
 	}
-	f.Directives = common.ParseDirectives(l)
+	f.Directives = common.ParseDirectives(l, false)
 	f.Selections = parseSelectionSet(l)
 	return f
 }

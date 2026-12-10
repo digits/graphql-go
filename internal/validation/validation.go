@@ -31,19 +31,26 @@ type valueTypeIssue struct {
 	message string
 }
 
+// DefaultOverlapPairLimit bounds overlap comparisons for an entire document.
+const DefaultOverlapPairLimit = 100_000
+
+const maxVariableValidationErrors = 20
+
 type context struct {
-	schema               *ast.Schema
-	doc                  *ast.ExecutableDefinition
-	errs                 []*errors.QueryError
-	opErrs               map[*ast.OperationDefinition][]*errors.QueryError
-	usedVars             map[*ast.OperationDefinition]varSet
-	fieldMap             map[*ast.Field]fieldInfo
-	overlapValidated     map[selectionPair]bool
-	maxDepth             int
-	overlapPairLimit     int
-	overlapPairsObserved int
-	overlapLimitHit      bool
-	validateDeprecated   bool
+	schema                *ast.Schema
+	doc                   *ast.ExecutableDefinition
+	errs                  []*errors.QueryError
+	opErrs                map[*ast.OperationDefinition][]*errors.QueryError
+	usedVars              map[*ast.OperationDefinition]varSet
+	fieldMap              map[*ast.Field]fieldInfo
+	overlapValidated      map[selectionPair]bool
+	maxDepth              int
+	overlapPairLimit      int
+	overlapPairsObserved  int
+	overlapLimitHit       bool
+	validateDeprecated    bool
+	variableErrors        int
+	variableErrorLimitHit bool
 }
 
 func (c *context) addErr(loc errors.Location, rule string, format string, a ...any) {
@@ -58,12 +65,27 @@ func (c *context) addErrMultiLoc(locs []errors.Location, rule string, format str
 	})
 }
 
+func (c *context) addVariableErr(loc errors.Location, format string, a ...any) {
+	if c.variableErrors >= maxVariableValidationErrors {
+		if !c.variableErrorLimitHit {
+			c.variableErrorLimitHit = true
+			c.addErr(loc, "MaxVariableValidationErrors", "Too many validation errors, error limit reached. Validation aborted.")
+		}
+		return
+	}
+	c.variableErrors++
+	c.addErr(loc, "VariablesOfCorrectType", format, a...)
+}
+
 type opContext struct {
 	*context
 	ops []*ast.OperationDefinition
 }
 
 func newContext(s *ast.Schema, doc *ast.ExecutableDefinition, maxDepth int, overlapPairLimit int, validateDeprecated bool) *context {
+	if overlapPairLimit <= 0 {
+		overlapPairLimit = DefaultOverlapPairLimit
+	}
 	return &context{
 		schema:             s,
 		doc:                doc,
@@ -78,6 +100,14 @@ func newContext(s *ast.Schema, doc *ast.ExecutableDefinition, maxDepth int, over
 }
 
 func Validate(s *ast.Schema, doc *ast.ExecutableDefinition, variables map[string]any, maxDepth int, overlapPairLimit int, validateDeprecated bool) []*errors.QueryError {
+	return validate(s, doc, variables, maxDepth, overlapPairLimit, validateDeprecated, "")
+}
+
+func ValidateForOperation(s *ast.Schema, doc *ast.ExecutableDefinition, variables map[string]any, maxDepth int, overlapPairLimit int, validateDeprecated bool, operationName string) []*errors.QueryError {
+	return validate(s, doc, variables, maxDepth, overlapPairLimit, validateDeprecated, operationName)
+}
+
+func validate(s *ast.Schema, doc *ast.ExecutableDefinition, variables map[string]any, maxDepth int, overlapPairLimit int, validateDeprecated bool, operationName string) []*errors.QueryError {
 	c := newContext(s, doc, maxDepth, overlapPairLimit, validateDeprecated)
 
 	opNames := make(nameSet, len(doc.Operations))
@@ -110,16 +140,19 @@ func Validate(s *ast.Schema, doc *ast.ExecutableDefinition, variables map[string
 			if !canBeInput(t) {
 				c.addErr(v.TypeLoc, "VariablesAreInputTypesRule", "Variable %q cannot be non-input type %q.", "$"+v.Name.Name, t)
 			}
-			validateValue(opc, v, variables[v.Name.Name], t)
+			if operationName == "" || op.Name.Name == operationName {
+				if val, ok := variables[v.Name.Name]; ok || v.Default == nil {
+					validateValue(opc, v, val, t, v.Name.Name)
+					if c.variableErrorLimitHit {
+						return c.errs
+					}
+				}
+			}
 
 			if v.Default != nil {
 				validateLiteral(opc, v.Default)
 
 				if t != nil {
-					if nn, ok := t.(*ast.NonNull); ok {
-						c.addErr(v.Default.Location(), "DefaultValuesOfCorrectType", "Variable %q of type %q is required and will not use the default value. Perhaps you meant to use type %q.", "$"+v.Name.Name, t, nn.OfType)
-					}
-
 					if inputType := unwrapInputObjectType(t); inputType != nil {
 						if obj, ok := v.Default.(*ast.ObjectValue); ok {
 							issues := collectInputObjectValueIssues(opc, obj, inputType)
@@ -162,6 +195,9 @@ func Validate(s *ast.Schema, doc *ast.ExecutableDefinition, variables map[string
 		}
 
 		validateSelectionSet(opc, op.Selections, entryPoint)
+		if c.overlapLimitHit {
+			return c.errs
+		}
 
 		fragUsed := make(map[*ast.FragmentDefinition]struct{})
 		markUsedFragments(c, op.Selections, fragUsed)
@@ -191,6 +227,9 @@ func Validate(s *ast.Schema, doc *ast.ExecutableDefinition, variables map[string
 		}
 
 		validateSelectionSet(opc, frag.Selections, t)
+		if c.overlapLimitHit {
+			return c.errs
+		}
 
 		if _, ok := fragVisited[frag]; !ok {
 			detectFragmentCycle(c, frag.Selections, fragVisited, nil, map[string]int{frag.Name.Name: 0})
@@ -225,14 +264,21 @@ func Validate(s *ast.Schema, doc *ast.ExecutableDefinition, variables map[string
 	return c.errs
 }
 
-func validateValue(c *opContext, v *ast.InputValueDefinition, val any, t ast.Type) {
+func validateValue(c *opContext, v *ast.InputValueDefinition, val any, t ast.Type, path string) {
+	if c.variableErrorLimitHit {
+		return
+	}
+	at := ""
+	if path != v.Name.Name {
+		at = fmt.Sprintf(" at %q", path)
+	}
 	switch t := t.(type) {
 	case *ast.NonNull:
 		if val == nil {
-			c.addErr(v.Loc, "VariablesOfCorrectType", "Variable \"%s\" has invalid value null.\nExpected type \"%s\", found null.", v.Name.Name, t)
+			c.addVariableErr(v.Loc, "Variable \"%s\" has invalid value null%s.\nExpected type \"%s\", found null.", v.Name.Name, at, t)
 			return
 		}
-		validateValue(c, v, val, t.OfType)
+		validateValue(c, v, val, t.OfType, path)
 	case *ast.List:
 		if val == nil {
 			return
@@ -240,11 +286,18 @@ func validateValue(c *opContext, v *ast.InputValueDefinition, val any, t ast.Typ
 		vv, ok := val.([]any)
 		if !ok {
 			// Input coercion rules allow single items without wrapping array
-			validateValue(c, v, val, t.OfType)
+			validateValue(c, v, val, t.OfType, path)
 			return
 		}
-		for _, elem := range vv {
-			validateValue(c, v, elem, t.OfType)
+		for i, elem := range vv {
+			validateValue(c, v, elem, t.OfType, fmt.Sprintf("%s[%d]", path, i))
+			if c.variableErrorLimitHit {
+				return
+			}
+		}
+	case *ast.ScalarTypeDefinition:
+		if val != nil && !validScalarVariable(t.Name, val) {
+			c.addVariableErr(v.Loc, "Variable \"%s\" has invalid value%s.\nExpected type \"%s\", found %T.", v.Name.Name, at, t, val)
 		}
 	case *ast.EnumTypeDefinition:
 		if val == nil {
@@ -252,7 +305,7 @@ func validateValue(c *opContext, v *ast.InputValueDefinition, val any, t ast.Typ
 		}
 		e, ok := val.(string)
 		if !ok {
-			c.addErr(v.Loc, "VariablesOfCorrectType", "Variable \"%s\" has invalid type %T.\nExpected type \"%s\", found %v.", v.Name.Name, val, t, val)
+			c.addVariableErr(v.Loc, "Variable \"%s\" has invalid type %T%s.\nExpected type \"%s\", found %v.", v.Name.Name, val, at, t, val)
 			return
 		}
 		for _, option := range t.EnumValuesDefinition {
@@ -260,29 +313,119 @@ func validateValue(c *opContext, v *ast.InputValueDefinition, val any, t ast.Typ
 				return
 			}
 		}
-		c.addErr(v.Loc, "VariablesOfCorrectType", "Variable \"%s\" has invalid value %s.\nExpected type \"%s\", found %s.", v.Name.Name, e, t, e)
+		c.addVariableErr(v.Loc, "Variable \"%s\" has invalid value %s%s.\nExpected type \"%s\", found %s.", v.Name.Name, e, at, t, e)
 	case *ast.InputObject:
 		if val == nil {
 			return
 		}
 		in, ok := val.(map[string]any)
 		if !ok {
-			c.addErr(v.Loc, "VariablesOfCorrectType", "Variable \"%s\" has invalid type %T.\nExpected type \"%s\", found %s.", v.Name.Name, val, t, val)
+			c.addVariableErr(v.Loc, "Variable \"%s\" has invalid type %T%s.\nExpected type \"%s\", found %s.", v.Name.Name, val, at, t, val)
 			return
 		}
+		// Entries not defined by the type must raise a request error. Iterating the
+		// declared fields alone cannot see them, so walk the supplied map too. The
+		// literal path (validateValueType, case *ast.InputObject) already enforces
+		// this; without the same check here, an undefined entry supplied through a
+		// variable is silently dropped and the request succeeds.
+		unknown := make([]string, 0)
+		for name := range in {
+			if t.Values.Get(name) == nil {
+				unknown = append(unknown, name)
+			}
+		}
+		// Map iteration order is random; sort so repeated runs report identically.
+		slices.Sort(unknown)
+		for _, name := range unknown {
+			suggestion := makeSuggestion("Did you mean", t.Values.Names(), name)
+			c.addVariableErr(v.Loc, "Variable \"%s\" has invalid value%s.\nField %q is not defined by type %q.%s", v.Name.Name, at, name, t.Name, suggestion)
+			if c.variableErrorLimitHit {
+				return
+			}
+		}
+
+		// Validate @oneOf constraint: exactly one non-null field must be provided.
+		if t.Directives.Get("oneOf") != nil {
+			if len(in) != 1 {
+				c.addVariableErr(v.Loc, "Variable \"%s\" has invalid value%s.\nOneOf Input Object %q must specify exactly one key.", v.Name.Name, at, t.Name)
+				return
+			}
+			for name, fieldVal := range in {
+				if fieldVal == nil {
+					c.addVariableErr(v.Loc, "Variable \"%s\" has invalid value%s.\nField %q must be non-null.", v.Name.Name, at, t.Name+"."+name)
+					return
+				}
+			}
+		}
+
 		for _, f := range t.Values {
-			fieldVal := in[f.Name.Name]
-			validateValue(c, f, fieldVal, f.Type)
+			fieldVal, ok := in[f.Name.Name]
+			if !ok && f.Default != nil {
+				continue
+			}
+			validateValue(c, v, fieldVal, f.Type, path+"."+f.Name.Name)
+			if c.variableErrorLimitHit {
+				return
+			}
 		}
 	}
+}
+
+func validScalarVariable(name string, val any) bool {
+	switch name {
+	case "Int":
+		switch v := val.(type) {
+		case int:
+			return int64(v) >= math.MinInt32 && int64(v) <= math.MaxInt32
+		case int32:
+			return true
+		case int64:
+			return v >= math.MinInt32 && v <= math.MaxInt32
+		case float64:
+			return v >= math.MinInt32 && v <= math.MaxInt32 && math.Trunc(v) == v
+		}
+	case "Float":
+		switch v := val.(type) {
+		case int, int32, int64:
+			return true
+		case float64:
+			return !math.IsNaN(v) && !math.IsInf(v, 0)
+		}
+	case "String":
+		_, ok := val.(string)
+		return ok
+	case "Boolean":
+		_, ok := val.(bool)
+		return ok
+	case "ID":
+		switch v := val.(type) {
+		case string, int, int32, int64:
+			return true
+		case float64:
+			return !math.IsNaN(v) && !math.IsInf(v, 0) && math.Trunc(v) == v
+		}
+	default:
+		return true
+	}
+	return false
+}
+
+// fragmentDepth identifies a fragment spread at a given depth.
+type fragmentDepth struct {
+	frag  *ast.FragmentDefinition
+	depth int
 }
 
 // validates the query doesn't go deeper than maxDepth (if set). Returns whether
 // or not query validated max depth to avoid excessive recursion.
 //
-// The visited map is necessary to ensure that max depth validation does not get stuck in cyclical
-// fragment spreads.
-func validateMaxDepth(c *opContext, sels []ast.Selection, visited map[*ast.FragmentDefinition]struct{}, depth int) bool {
+// The visited map records each fragment together with the depth it was spread
+// at. A fragment spread again at a different depth must be checked again,
+// because its fields end up at different depths; a spread at a depth already
+// checked is skipped, which stops cyclical fragment spreads. Depth never grows
+// past maxDepth+1 (a field beyond maxDepth is not descended into), so each
+// fragment is walked at most maxDepth+1 times.
+func validateMaxDepth(c *opContext, sels []ast.Selection, visited map[fragmentDepth]struct{}, depth int) bool {
 	// maxDepth checking is turned off when maxDepth is 0
 	if c.maxDepth == 0 {
 		return false
@@ -290,7 +433,7 @@ func validateMaxDepth(c *opContext, sels []ast.Selection, visited map[*ast.Fragm
 
 	exceededMaxDepth := false
 	if visited == nil {
-		visited = map[*ast.FragmentDefinition]struct{}{}
+		visited = map[fragmentDepth]struct{}{}
 	}
 
 	for _, sel := range sels {
@@ -316,11 +459,12 @@ func validateMaxDepth(c *opContext, sels []ast.Selection, visited map[*ast.Fragm
 				continue
 			}
 
-			if _, ok := visited[frag]; ok {
-				// we've already seen this fragment, don't check depth again.
+			key := fragmentDepth{frag: frag, depth: depth}
+			if _, ok := visited[key]; ok {
+				// we've already checked this fragment at this depth.
 				continue
 			}
-			visited[frag] = struct{}{}
+			visited[key] = struct{}{}
 
 			// Depth is not incremented because fragments have the same depth as surrounding fields
 			exceededMaxDepth = exceededMaxDepth || validateMaxDepth(c, frag.Selections, visited, depth)
@@ -831,6 +975,26 @@ func detectFragmentCycleSel(c *context, sel ast.Selection, fragVisited map[*ast.
 }
 
 func (c *context) validateOverlap(a, b ast.Selection, reasons *[]string, locs *[]errors.Location, parentMutuallyExclusive bool) {
+	if c.overlapLimitHit {
+		return
+	}
+	// Cached and identical pairs still cost work and can be revisited many times.
+	if c.overlapPairsObserved >= c.overlapPairLimit {
+		c.overlapLimitHit = true
+		var loc errors.Location
+		switch sel := a.(type) {
+		case *ast.Field:
+			loc = sel.Alias.Loc
+		case *ast.InlineFragment:
+			loc = sel.Loc
+		case *ast.FragmentSpread:
+			loc = sel.Loc
+		}
+		c.addErr(loc, "OverlapValidationLimitExceeded", "Overlapping field validation aborted after examining %d pairs (limit %d). Consider restructuring the query or increasing the limit.", c.overlapPairsObserved, c.overlapPairLimit)
+		return
+	}
+	c.overlapPairsObserved++
+
 	if a == b {
 		return
 	}
@@ -853,32 +1017,15 @@ func (c *context) validateOverlap(a, b ast.Selection, reasons *[]string, locs *[
 	}
 	c.overlapValidated[key] = parentMutuallyExclusive
 
-	if c.overlapPairLimit > 0 && !c.overlapLimitHit {
-		c.overlapPairsObserved++
-		if c.overlapPairsObserved > c.overlapPairLimit {
-			c.overlapLimitHit = true
-			// determine a representative location for error reporting
-			var loc errors.Location
-			switch sel := a.(type) {
-			case *ast.Field:
-				loc = sel.Alias.Loc
-			case *ast.InlineFragment:
-				loc = sel.Loc
-			case *ast.FragmentSpread:
-				loc = sel.Loc
-			default:
-				// leave zero value
-			}
-			c.addErr(loc, "OverlapValidationLimitExceeded", "Overlapping field validation aborted after examining %d pairs (limit %d). Consider restructuring the query or increasing the limit.", c.overlapPairsObserved-1, c.overlapPairLimit)
-			return
-		}
-	}
-
 	switch a := a.(type) {
 	case *ast.Field:
 		switch b := b.(type) {
 		case *ast.Field:
-			if reasons2, locs2 := c.validateFieldOverlap(a, b, parentMutuallyExclusive); len(reasons2) != 0 {
+			reasons2, locs2 := c.validateFieldOverlap(a, b, parentMutuallyExclusive)
+			if c.overlapLimitHit {
+				return
+			}
+			if len(reasons2) != 0 {
 				locs2 = append(locs2, a.Alias.Loc, b.Alias.Loc)
 				if reasons == nil {
 					c.addErrMultiLoc(locs2, "OverlappingFieldsCanBeMergedRule", "Fields %q conflict because %s. Use different aliases on the fields to fetch both if this was intentional.", a.Alias.Name, strings.Join(reasons2, " and "))
@@ -893,12 +1040,18 @@ func (c *context) validateOverlap(a, b ast.Selection, reasons *[]string, locs *[
 		case *ast.InlineFragment:
 			for _, sel := range b.Selections {
 				c.validateOverlap(a, sel, reasons, locs, parentMutuallyExclusive)
+				if c.overlapLimitHit {
+					return
+				}
 			}
 
 		case *ast.FragmentSpread:
 			if frag := c.doc.Fragments.Get(b.Name.Name); frag != nil {
 				for _, sel := range frag.Selections {
 					c.validateOverlap(a, sel, reasons, locs, parentMutuallyExclusive)
+					if c.overlapLimitHit {
+						return
+					}
 				}
 			}
 
@@ -909,12 +1062,18 @@ func (c *context) validateOverlap(a, b ast.Selection, reasons *[]string, locs *[
 	case *ast.InlineFragment:
 		for _, sel := range a.Selections {
 			c.validateOverlap(sel, b, reasons, locs, parentMutuallyExclusive)
+			if c.overlapLimitHit {
+				return
+			}
 		}
 
 	case *ast.FragmentSpread:
 		if frag := c.doc.Fragments.Get(a.Name.Name); frag != nil {
 			for _, sel := range frag.Selections {
 				c.validateOverlap(sel, b, reasons, locs, parentMutuallyExclusive)
+				if c.overlapLimitHit {
+					return
+				}
 			}
 		}
 
@@ -980,16 +1139,25 @@ func (c *context) validateFieldOverlap(a, b *ast.Field, parentMutuallyExclusive 
 			if matches := bFieldIndex[name]; len(matches) != 0 {
 				for _, bMatch := range matches {
 					c.validateOverlap(a2, bMatch, &reasons, &locs, areMutuallyExclusive)
+					if c.overlapLimitHit {
+						return nil, nil
+					}
 				}
 			}
 			for _, bnf := range bNonField {
 				c.validateOverlap(a2, bnf, &reasons, &locs, areMutuallyExclusive)
+				if c.overlapLimitHit {
+					return nil, nil
+				}
 			}
 			continue
 		}
 		// For fragments / inline fragments we still need to compare against every selection in B.
 		for _, b2 := range b.SelectionSet {
 			c.validateOverlap(a2, b2, &reasons, &locs, areMutuallyExclusive)
+			if c.overlapLimitHit {
+				return nil, nil
+			}
 		}
 	}
 

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
+	"strings"
 	"text/scanner"
 
 	"github.com/graph-gophers/graphql-go/ast"
@@ -33,7 +35,16 @@ func Parse(s *ast.Schema, schemaString string, useStringDescriptions bool) error
 		return err
 	}
 
+	for _, enum := range s.Enums {
+		if err := validateEnumValues(enum); err != nil {
+			return err
+		}
+	}
+
 	if err := mergeExtensions(s); err != nil {
+		return err
+	}
+	if err := resolveDirectives(s, s.SchemaDefinition.Directives, "SCHEMA"); err != nil {
 		return err
 	}
 
@@ -42,11 +53,17 @@ func Parse(s *ast.Schema, schemaString string, useStringDescriptions bool) error
 			return err
 		}
 	}
+	if err := validateInputObjectCycles(s); err != nil {
+		return err
+	}
 	for _, d := range s.Directives {
 		for _, arg := range d.Arguments {
 			t, err := common.ResolveType(arg.Type, s.Resolve)
 			if err != nil {
 				return err
+			}
+			if err := validateInputType(t); err != nil {
+				return errors.Errorf("directive %q argument %q: %s", d.Name, arg.Name.Name, err)
 			}
 			arg.Type = t
 		}
@@ -106,7 +123,12 @@ func Parse(s *ast.Schema, schemaString string, useStringDescriptions bool) error
 	for _, typeDef := range s.Types {
 		switch t := typeDef.(type) {
 		case *ast.InterfaceTypeDefinition:
+			seenIfaces := make(map[string]struct{}, len(t.Interfaces))
 			for i, implements := range t.Interfaces {
+				if _, ok := seenIfaces[implements.Name]; ok {
+					return errors.Errorf("interface %q implements interface %q more than once", t.Name, implements.Name)
+				}
+				seenIfaces[implements.Name] = struct{}{}
 				typ, ok := s.Types[implements.Name]
 				if !ok {
 					return errors.Errorf("interface %q not found", implements)
@@ -121,11 +143,11 @@ func Parse(s *ast.Schema, schemaString string, useStringDescriptions bool) error
 					if implField == nil {
 						return errors.Errorf("interface %q expects field %q but %q does not provide it", intf.Name, f, t.Name)
 					}
-					intfField := intf.Fields.Get(f)
-					if err := validateImplementingFieldArguments(intf.Name, t.Name, "interface", intfField, implField); err != nil {
+					ifaceField := intf.Fields.Get(f)
+					if err := validateImplementingFieldArguments(intf.Name, t.Name, "interface", ifaceField, implField); err != nil {
 						return err
 					}
-					if intfField.Directives.Get("deprecated") == nil && implField.Directives.Get("deprecated") != nil {
+					if ifaceField.Directives.Get("deprecated") == nil && implField.Directives.Get("deprecated") != nil {
 						return errors.Errorf("interface %q field %q is not deprecated but implementing interface %q marks it as deprecated", intf.Name, f, t.Name)
 					}
 				}
@@ -147,26 +169,32 @@ func Parse(s *ast.Schema, schemaString string, useStringDescriptions bool) error
 				return err
 			}
 		}
-		for i, intfName := range obj.InterfaceNames {
-			t, ok := s.Types[intfName]
+		seenIfaces := make(map[string]struct{}, len(obj.InterfaceNames))
+		for i, ifaceName := range obj.InterfaceNames {
+			if _, ok := seenIfaces[ifaceName]; ok {
+				return errors.Errorf("type %q implements interface %q more than once", obj.Name, ifaceName)
+			}
+			seenIfaces[ifaceName] = struct{}{}
+
+			t, ok := s.Types[ifaceName]
 			if !ok {
-				return errors.Errorf("interface %q not found", intfName)
+				return errors.Errorf("interface %q not found", ifaceName)
 			}
 			intf, ok := t.(*ast.InterfaceTypeDefinition)
 			if !ok {
-				return errors.Errorf("type %q is not an interface", intfName)
+				return errors.Errorf("type %q is not an interface", ifaceName)
 			}
 			for _, f := range intf.Fields.Names() {
 				implField := obj.Fields.Get(f)
 				if implField == nil {
-					return errors.Errorf("interface %q expects field %q but %q does not provide it", intfName, f, obj.Name)
+					return errors.Errorf("interface %q expects field %q but %q does not provide it", ifaceName, f, obj.Name)
 				}
-				intfField := intf.Fields.Get(f)
-				if err := validateImplementingFieldArguments(intfName, obj.Name, "type", intfField, implField); err != nil {
+				ifaceField := intf.Fields.Get(f)
+				if err := validateImplementingFieldArguments(ifaceName, obj.Name, "type", ifaceField, implField); err != nil {
 					return err
 				}
-				if intfField.Directives.Get("deprecated") == nil && implField.Directives.Get("deprecated") != nil {
-					return errors.Errorf("interface %q field %q is not deprecated but implementing type %q marks it as deprecated", intfName, f, obj.Name)
+				if ifaceField.Directives.Get("deprecated") == nil && implField.Directives.Get("deprecated") != nil {
+					return errors.Errorf("interface %q field %q is not deprecated but implementing type %q marks it as deprecated", ifaceName, f, obj.Name)
 				}
 			}
 			obj.Interfaces[i] = intf
@@ -179,7 +207,12 @@ func Parse(s *ast.Schema, schemaString string, useStringDescriptions bool) error
 			return err
 		}
 		union.UnionMemberTypes = make([]*ast.ObjectTypeDefinition, len(union.TypeNames))
+		seenTypes := make(map[string]struct{}, len(union.TypeNames))
 		for i, name := range union.TypeNames {
+			if _, ok := seenTypes[name]; ok {
+				return errors.Errorf("union type %q already declared in %q", name, union.Name)
+			}
+			seenTypes[name] = struct{}{}
 			t, ok := s.Types[name]
 			if !ok {
 				return errors.Errorf("object type %q not found", name)
@@ -244,8 +277,52 @@ func Parse(s *ast.Schema, schemaString string, useStringDescriptions bool) error
 		}
 	}
 
+	if err := validateDefaultValues(s); err != nil {
+		return err
+	}
+
 	s.SchemaString = schemaString
 
+	return nil
+}
+
+func validateDefaultValues(s *ast.Schema) error {
+	check := func(owner string, values ast.ArgumentsDefinition) error {
+		for _, val := range values {
+			if val.Default == nil {
+				continue
+			}
+			if reason := validateConstValue(s, val.Default, val.Type); reason != "" {
+				return errors.Errorf("%s %q has an invalid default value %s: %s", owner, val.Name.Name, val.Default, reason)
+			}
+		}
+		return nil
+	}
+	for _, typeDef := range s.Types {
+		switch t := typeDef.(type) {
+		case *ast.ObjectTypeDefinition:
+			for _, field := range t.Fields {
+				if err := check("argument of "+t.Name+"."+field.Name, field.Arguments); err != nil {
+					return err
+				}
+			}
+		case *ast.InterfaceTypeDefinition:
+			for _, field := range t.Fields {
+				if err := check("argument of "+t.Name+"."+field.Name, field.Arguments); err != nil {
+					return err
+				}
+			}
+		case *ast.InputObject:
+			if err := check("field of "+t.Name, t.Values); err != nil {
+				return err
+			}
+		}
+	}
+	for _, directive := range s.Directives {
+		if err := check("argument of @"+directive.Name, directive.Arguments); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -255,23 +332,23 @@ func ParseSchema(schemaString string, useStringDescriptions bool) (*ast.Schema, 
 	return s, err
 }
 
-func validateImplementingFieldArguments(interfaceName, implementerName, implementerKind string, intfField, implField *ast.FieldDefinition) error {
-	for _, intfArg := range intfField.Arguments {
+func validateImplementingFieldArguments(interfaceName, implementerName, implementerKind string, ifaceField, implField *ast.FieldDefinition) error {
+	for _, intfArg := range ifaceField.Arguments {
 		implArg := implField.Arguments.Get(intfArg.Name.Name)
 		if implArg == nil {
-			return errors.Errorf("interface %q field %q expects argument %q but implementing %s %q does not provide it", interfaceName, intfField.Name, intfArg.Name.Name, implementerKind, implementerName)
+			return errors.Errorf("interface %q field %q expects argument %q but implementing %s %q does not provide it", interfaceName, ifaceField.Name, intfArg.Name.Name, implementerKind, implementerName)
 		}
 		if !typesEqual(intfArg.Type, implArg.Type) {
-			return errors.Errorf("interface %q field %q argument %q has type %q but implementing %s %q defines type %q", interfaceName, intfField.Name, intfArg.Name.Name, intfArg.Type, implementerKind, implementerName, implArg.Type)
+			return errors.Errorf("interface %q field %q argument %q has type %q but implementing %s %q defines type %q", interfaceName, ifaceField.Name, intfArg.Name.Name, intfArg.Type, implementerKind, implementerName, implArg.Type)
 		}
 	}
 
 	for _, implArg := range implField.Arguments {
-		if intfField.Arguments.Get(implArg.Name.Name) != nil {
+		if ifaceField.Arguments.Get(implArg.Name.Name) != nil {
 			continue
 		}
 		if isRequiredArgument(implArg) {
-			return errors.Errorf("interface %q field %q defines additional argument %q on implementing %s %q, but additional arguments must not be required", interfaceName, intfField.Name, implArg.Name.Name, implementerKind, implementerName)
+			return errors.Errorf("interface %q field %q defines additional argument %q on implementing %s %q, but additional arguments must not be required", interfaceName, ifaceField.Name, implArg.Name.Name, implementerKind, implementerName)
 		}
 	}
 
@@ -296,7 +373,20 @@ func typesEqual(a, b ast.Type) bool {
 	}
 }
 
+func validateEnumValues(enum *ast.EnumTypeDefinition) error {
+	seen := make(map[string]struct{}, len(enum.EnumValuesDefinition))
+	for _, v := range enum.EnumValuesDefinition {
+		if _, ok := seen[v.EnumValue]; ok {
+			return fmt.Errorf("enum value %q already declared in %q", v.EnumValue, enum.Name)
+		}
+		seen[v.EnumValue] = struct{}{}
+	}
+	return nil
+}
+
 func mergeExtensions(s *ast.Schema) error {
+	objIfaces := make(map[*ast.ObjectTypeDefinition]map[string]struct{})
+	unionMembers := make(map[*ast.Union]map[string]struct{})
 	for _, ext := range s.Extensions {
 		typ := s.Types[ext.Type.TypeName()]
 		if typ == nil {
@@ -310,6 +400,7 @@ func mergeExtensions(s *ast.Schema) error {
 		switch og := typ.(type) {
 		case *ast.ObjectTypeDefinition:
 			e := ext.Type.(*ast.ObjectTypeDefinition)
+			og.Directives = append(og.Directives, e.Directives...)
 
 			for _, field := range e.Fields {
 				if og.Fields.Get(field.Name) != nil {
@@ -318,27 +409,36 @@ func mergeExtensions(s *ast.Schema) error {
 			}
 			og.Fields = append(og.Fields, e.Fields...)
 
-			for _, en := range e.InterfaceNames {
-				for _, on := range og.InterfaceNames {
-					if on == en {
-						return fmt.Errorf("interface %q implemented in the extension is already implemented in %q", on, og.Name)
-					}
+			seen, ok := objIfaces[og]
+			if !ok {
+				seen = make(map[string]struct{}, len(og.InterfaceNames))
+				for _, name := range og.InterfaceNames {
+					seen[name] = struct{}{}
 				}
+				objIfaces[og] = seen
+			}
+			for _, name := range e.InterfaceNames {
+				if _, ok := seen[name]; ok {
+					return fmt.Errorf("interface %q implemented in the extension is already implemented in %q", name, og.Name)
+				}
+				seen[name] = struct{}{}
 			}
 			og.InterfaceNames = append(og.InterfaceNames, e.InterfaceNames...)
 
 		case *ast.InputObject:
 			e := ext.Type.(*ast.InputObject)
+			og.Directives = append(og.Directives, e.Directives...)
 
 			for _, field := range e.Values {
 				if og.Values.Get(field.Name.Name) != nil {
-					return fmt.Errorf("extended field %q already exists", field.Name)
+					return fmt.Errorf("extended field %q already exists", field.Name.Name)
 				}
 			}
 			og.Values = append(og.Values, e.Values...)
 
 		case *ast.InterfaceTypeDefinition:
 			e := ext.Type.(*ast.InterfaceTypeDefinition)
+			og.Directives = append(og.Directives, e.Directives...)
 
 			for _, field := range e.Fields {
 				if og.Fields.Get(field.Name) != nil {
@@ -346,22 +446,35 @@ func mergeExtensions(s *ast.Schema) error {
 				}
 			}
 			og.Fields = append(og.Fields, e.Fields...)
+			og.Interfaces = append(og.Interfaces, e.Interfaces...)
 
 		case *ast.Union:
 			e := ext.Type.(*ast.Union)
+			og.Directives = append(og.Directives, e.Directives...)
 
-			for _, en := range e.TypeNames {
-				for _, on := range og.TypeNames {
-					if on == en {
-						return fmt.Errorf("union type %q already declared in %q", on, og.Name)
-					}
+			seen, ok := unionMembers[og]
+			if !ok {
+				seen = make(map[string]struct{}, len(og.TypeNames))
+				for _, name := range og.TypeNames {
+					seen[name] = struct{}{}
 				}
+				unionMembers[og] = seen
+			}
+			for _, name := range e.TypeNames {
+				if _, ok := seen[name]; ok {
+					return fmt.Errorf("union type %q already declared in %q", name, og.Name)
+				}
+				seen[name] = struct{}{}
 			}
 			og.TypeNames = append(og.TypeNames, e.TypeNames...)
 
 		case *ast.EnumTypeDefinition:
 			e := ext.Type.(*ast.EnumTypeDefinition)
+			og.Directives = append(og.Directives, e.Directives...)
 
+			if err := validateEnumValues(e); err != nil {
+				return err
+			}
 			for _, en := range e.EnumValuesDefinition {
 				for _, on := range og.EnumValuesDefinition {
 					if on.EnumValue == en.EnumValue {
@@ -405,7 +518,7 @@ func resolveNamedType(s *ast.Schema, t ast.NamedType) error {
 		if len(t.Values) == 0 {
 			return errors.Errorf("input object type %q must define one or more fields", t.Name)
 		}
-		if err := resolveInputObject(s, t.Values); err != nil {
+		if err := resolveInputObject(s, t.Values, "INPUT_FIELD_DEFINITION"); err != nil {
 			return err
 		}
 		if err := resolveDirectives(s, t.Directives, "INPUT_OBJECT"); err != nil {
@@ -419,16 +532,91 @@ func resolveNamedType(s *ast.Schema, t ast.NamedType) error {
 	return nil
 }
 
+func validateInputObjectCycles(s *ast.Schema) error {
+	visited := make(map[*ast.InputObject]bool)
+	active := make(map[*ast.InputObject]int)
+	var path []string
+	var visit func(*ast.InputObject) error
+	visit = func(in *ast.InputObject) error {
+		active[in] = len(path)
+		for _, field := range in.Values {
+			nonNull, ok := field.Type.(*ast.NonNull)
+			if !ok {
+				continue
+			}
+			next, ok := nonNull.OfType.(*ast.InputObject)
+			if !ok {
+				continue
+			}
+			path = append(path, field.Name.Name)
+			if start, ok := active[next]; ok {
+				return errors.Errorf("Cannot reference Input Object %q within itself through a series of non-null fields: %q", next.Name, strings.Join(path[start:], "."))
+			}
+			if !visited[next] {
+				if err := visit(next); err != nil {
+					return err
+				}
+			}
+			path = path[:len(path)-1]
+		}
+		delete(active, in)
+		visited[in] = true
+		return nil
+	}
+	for _, name := range slices.Sorted(maps.Keys(s.Types)) {
+		if in, ok := s.Types[name].(*ast.InputObject); ok && !visited[in] {
+			if err := visit(in); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func resolveField(s *ast.Schema, f *ast.FieldDefinition) error {
 	t, err := common.ResolveType(f.Type, s.Resolve)
 	if err != nil {
 		return err
 	}
+	if err := validateOutputType(t); err != nil {
+		return errors.Errorf("field %q: %s", f.Name, err)
+	}
 	f.Type = t
 	if err := resolveDirectives(s, f.Directives, "FIELD_DEFINITION"); err != nil {
 		return err
 	}
-	return resolveInputObject(s, f.Arguments)
+	return resolveInputObject(s, f.Arguments, "ARGUMENT_DEFINITION")
+}
+
+func namedType(t ast.Type) ast.Type {
+	for {
+		switch wrapped := t.(type) {
+		case *ast.List:
+			t = wrapped.OfType
+		case *ast.NonNull:
+			t = wrapped.OfType
+		default:
+			return t
+		}
+	}
+}
+
+func validateInputType(t ast.Type) error {
+	switch namedType(t).(type) {
+	case *ast.ScalarTypeDefinition, *ast.EnumTypeDefinition, *ast.InputObject:
+		return nil
+	default:
+		return fmt.Errorf("type %q is not an input type", t)
+	}
+}
+
+func validateOutputType(t ast.Type) error {
+	switch namedType(t).(type) {
+	case *ast.ScalarTypeDefinition, *ast.EnumTypeDefinition, *ast.ObjectTypeDefinition, *ast.InterfaceTypeDefinition, *ast.Union:
+		return nil
+	default:
+		return fmt.Errorf("type %q is not an output type", t)
+	}
 }
 
 func resolveDirectives(s *ast.Schema, directives ast.DirectiveList, loc string) error {
@@ -444,8 +632,12 @@ func resolveDirectives(s *ast.Schema, directives ast.DirectiveList, loc string) 
 			return errors.Errorf("invalid location %q for directive %q (must be one of %v)", loc, dirName, dd.Locations)
 		}
 		for _, arg := range d.Arguments {
-			if dd.Arguments.Get(arg.Name.Name) == nil {
+			argDef := dd.Arguments.Get(arg.Name.Name)
+			if argDef == nil {
 				return errors.Errorf("invalid argument %q for directive %q", arg.Name.Name, dirName)
+			}
+			if reason := validateConstValue(s, arg.Value, argDef.Type); reason != "" {
+				return errors.Errorf("invalid value %s for argument %q of directive %q: %s", arg.Value, arg.Name.Name, dirName, reason)
 			}
 		}
 		for _, arg := range dd.Arguments {
@@ -465,15 +657,142 @@ func resolveDirectives(s *ast.Schema, directives ast.DirectiveList, loc string) 
 	return nil
 }
 
-func resolveInputObject(s *ast.Schema, values ast.ArgumentsDefinition) error {
+func validateConstValue(s *ast.Schema, value ast.Value, t ast.Type) string {
+	if value == nil {
+		return fmt.Sprintf("expected value of type %q, found no value", t)
+	}
+
+	resolvedType, err := common.ResolveType(t, s.Resolve)
+	if err != nil {
+		return err.Error()
+	}
+	t = resolvedType
+
+	_, isNull := value.(*ast.NullValue)
+	if nonNull, ok := t.(*ast.NonNull); ok {
+		if isNull {
+			return fmt.Sprintf("expected value of type %q, found null", t)
+		}
+		t = nonNull.OfType
+	}
+	if isNull {
+		return ""
+	}
+
+	switch t := t.(type) {
+	case *ast.List:
+		list, ok := value.(*ast.ListValue)
+		if !ok {
+			return validateConstValue(s, value, t.OfType)
+		}
+		for _, entry := range list.Values {
+			if reason := validateConstValue(s, entry, t.OfType); reason != "" {
+				return reason
+			}
+		}
+		return ""
+
+	case *ast.InputObject:
+		object, ok := value.(*ast.ObjectValue)
+		if !ok {
+			return fmt.Sprintf("expected value of type %q, found %s", t, value)
+		}
+		provided := make(map[string]struct{}, len(object.Fields))
+		for _, field := range object.Fields {
+			if _, exists := provided[field.Name.Name]; exists {
+				return fmt.Sprintf("field %q is provided more than once", field.Name.Name)
+			}
+			inputField := t.Values.Get(field.Name.Name)
+			if inputField == nil {
+				return fmt.Sprintf("field %q is not defined by type %q", field.Name.Name, t.Name)
+			}
+			if reason := validateConstValue(s, field.Value, inputField.Type); reason != "" {
+				return reason
+			}
+			provided[field.Name.Name] = struct{}{}
+		}
+		for _, inputField := range t.Values {
+			if _, ok := provided[inputField.Name.Name]; ok {
+				continue
+			}
+			if _, required := inputField.Type.(*ast.NonNull); required && inputField.Default == nil {
+				return fmt.Sprintf("field %q of required type %q was not provided", t.Name+"."+inputField.Name.Name, inputField.Type)
+			}
+		}
+		if t.Directives.Get("oneOf") != nil {
+			if len(object.Fields) != 1 {
+				return fmt.Sprintf("OneOf input object %q must specify exactly one field", t.Name)
+			}
+			if _, isNull := object.Fields[0].Value.(*ast.NullValue); isNull {
+				return fmt.Sprintf("field %q must be non-null", t.Name+"."+object.Fields[0].Name.Name)
+			}
+		}
+		return ""
+
+	case *ast.EnumTypeDefinition:
+		if literal, ok := value.(*ast.PrimitiveValue); ok && literal.Type == scanner.Ident {
+			for _, option := range t.EnumValuesDefinition {
+				if option.EnumValue == literal.Text {
+					return ""
+				}
+			}
+		}
+		return fmt.Sprintf("enum %q cannot represent value %s", t.Name, value)
+
+	case *ast.ScalarTypeDefinition:
+		switch t.Name {
+		case "Int", "Float", "String", "Boolean", "ID":
+		default:
+			return ""
+		}
+		literal, ok := value.(*ast.PrimitiveValue)
+		if !ok {
+			return fmt.Sprintf("expected value of type %q, found %s", t, value)
+		}
+		var valid bool
+		switch t.Name {
+		case "Int":
+			if literal.Type == scanner.Int {
+				_, err := strconv.ParseInt(literal.Text, 10, 32)
+				valid = err == nil
+			}
+		case "Float":
+			if literal.Type == scanner.Int || literal.Type == scanner.Float {
+				_, err := strconv.ParseFloat(literal.Text, 64)
+				valid = err == nil
+			}
+		case "String":
+			valid = literal.Type == scanner.String
+		case "Boolean":
+			valid = literal.Type == scanner.Ident && (literal.Text == "true" || literal.Text == "false")
+		case "ID":
+			valid = literal.Type == scanner.String
+			if literal.Type == scanner.Int {
+				_, err := strconv.ParseInt(literal.Text, 10, 32)
+				valid = err == nil
+			}
+		}
+		if !valid {
+			return fmt.Sprintf("%s cannot represent value %s", t.Name, value)
+		}
+		return ""
+	}
+
+	return fmt.Sprintf("expected value of type %q, found %s", t, value)
+}
+
+func resolveInputObject(s *ast.Schema, values ast.ArgumentsDefinition, loc string) error {
 	for _, v := range values {
 		t, err := common.ResolveType(v.Type, s.Resolve)
 		if err != nil {
 			return err
 		}
+		if err := validateInputType(t); err != nil {
+			return errors.Errorf("input value %q: %s", v.Name.Name, err)
+		}
 		v.Type = t
 
-		if err := resolveDirectives(s, v.Directives, "ARGUMENT_DEFINITION"); err != nil {
+		if err := resolveDirectives(s, v.Directives, loc); err != nil {
 			return err
 		}
 
@@ -484,65 +803,83 @@ func resolveInputObject(s *ast.Schema, values ast.ArgumentsDefinition) error {
 func parseSchema(s *ast.Schema, l *common.Lexer) {
 	l.ConsumeWhitespace()
 
+	typeNames := make(map[string]struct{})
+	dirNames := make(map[string]struct{})
+	addType := func(t ast.NamedType, loc errors.Location) {
+		name := t.TypeName()
+		if _, ok := typeNames[name]; ok {
+			l.SyntaxErrorAt(fmt.Sprintf("type %q already declared", name), loc)
+		}
+		typeNames[name] = struct{}{}
+		s.Types[name] = t
+	}
+
 	for l.Peek() != scanner.EOF {
-		desc := l.DescComment()
+		hasStringDesc := l.Peek() == scanner.String
+		descLoc := l.Location()
+		desc, descIsSet := l.ConsumeDescription()
 		switch x := l.ConsumeIdent(); x {
 
 		case "schema":
 			s.Present = true
 			s.Loc = l.Location()
 			s.Desc = desc
-			s.SchemaDefinition.Directives = common.ParseDirectives(l)
-			l.ConsumeToken('{')
-			for l.Peek() != '}' {
-
-				name := l.ConsumeIdent()
-				l.ConsumeToken(':')
-				typ := l.ConsumeIdent()
-				s.EntryPointNames[name] = typ
-			}
-			l.ConsumeToken('}')
+			s.SchemaDefinition.Directives = common.ParseDirectives(l, true)
+			parseSchemaOperationTypes(s, l)
 
 		case "type":
 			obj := parseObjectDef(l)
 			obj.Desc = desc
-			s.Types[obj.Name] = obj
+			obj.DescIsSet = descIsSet
+			addType(obj, obj.Loc)
 			s.Objects = append(s.Objects, obj)
 
 		case "interface":
 			iface := parseInterfaceDef(l)
 			iface.Desc = desc
-			s.Types[iface.Name] = iface
+			iface.DescIsSet = descIsSet
+			addType(iface, iface.Loc)
 
 		case "union":
 			union := parseUnionDef(l)
 			union.Desc = desc
-			s.Types[union.Name] = union
+			union.DescIsSet = descIsSet
+			addType(union, union.Loc)
 			s.Unions = append(s.Unions, union)
 
 		case "enum":
 			enum := parseEnumDef(l)
 			enum.Desc = desc
-			s.Types[enum.Name] = enum
+			enum.DescIsSet = descIsSet
+			addType(enum, enum.Loc)
 			s.Enums = append(s.Enums, enum)
 
 		case "input":
 			input := parseInputDef(l)
 			input.Desc = desc
-			s.Types[input.Name] = input
+			input.DescIsSet = descIsSet
+			addType(input, input.Loc)
 
 		case "scalar":
 			loc := l.Location()
 			name := l.ConsumeIdent()
-			directives := common.ParseDirectives(l)
-			s.Types[name] = &ast.ScalarTypeDefinition{Name: name, Desc: desc, Directives: directives, Loc: loc}
+			directives := common.ParseDirectives(l, true)
+			addType(&ast.ScalarTypeDefinition{Name: name, Desc: desc, DescIsSet: descIsSet, Directives: directives, Loc: loc}, loc)
 
 		case "directive":
 			directive := parseDirectiveDef(l)
 			directive.Desc = desc
+			directive.DescIsSet = descIsSet
+			if _, ok := dirNames[directive.Name]; ok {
+				l.SyntaxErrorAt(fmt.Sprintf("directive %q already declared", "@"+directive.Name), directive.Loc)
+			}
+			dirNames[directive.Name] = struct{}{}
 			s.Directives[directive.Name] = directive
 
 		case "extend":
+			if hasStringDesc {
+				l.SyntaxErrorAt("descriptions are not allowed on type system extensions", descLoc)
+			}
 			parseExtension(s, l)
 
 		default:
@@ -552,31 +889,34 @@ func parseSchema(s *ast.Schema, l *common.Lexer) {
 }
 
 func parseObjectDef(l *common.Lexer) *ast.ObjectTypeDefinition {
+	return parseObject(l, false)
+}
+
+func parseObject(l *common.Lexer, isExtension bool) *ast.ObjectTypeDefinition {
 	object := &ast.ObjectTypeDefinition{Loc: l.Location(), Name: l.ConsumeIdent()}
 
-	for l.Peek() != '{' {
-		if l.Peek() == '@' {
-			object.Directives = common.ParseDirectives(l)
-			continue
-		}
-
-		if l.Peek() != scanner.Ident {
-			break
-		}
-
+	if l.PeekIdent() == "implements" {
 		l.ConsumeKeyword("implements")
+		if l.Peek() == '&' {
+			l.ConsumeToken('&')
+		}
+		object.InterfaceNames = append(object.InterfaceNames, l.ConsumeIdent())
 
-		for l.Peek() != '{' && l.Peek() != '@' {
-			if l.Peek() == '&' {
-				l.ConsumeToken('&')
-			}
-
+		for l.Peek() == '&' {
+			l.ConsumeToken('&')
 			object.InterfaceNames = append(object.InterfaceNames, l.ConsumeIdent())
 		}
 	}
-	l.ConsumeToken('{')
-	object.Fields = parseFieldsDef(l)
-	l.ConsumeToken('}')
+
+	if l.Peek() == '@' {
+		object.Directives = append(object.Directives, common.ParseDirectives(l, true)...)
+	}
+
+	if !isExtension || l.Peek() == '{' || (len(object.InterfaceNames) == 0 && len(object.Directives) == 0) {
+		l.ConsumeToken('{')
+		object.Fields = parseFieldsDef(l)
+		l.ConsumeToken('}')
+	}
 
 	return object
 }
@@ -594,7 +934,7 @@ func parseInterfaceDef(l *common.Lexer) *ast.InterfaceTypeDefinition {
 		}
 	}
 
-	i.Directives = common.ParseDirectives(l)
+	i.Directives = common.ParseDirectives(l, true)
 
 	l.ConsumeToken('{')
 	i.Fields = parseFieldsDef(l)
@@ -606,7 +946,7 @@ func parseInterfaceDef(l *common.Lexer) *ast.InterfaceTypeDefinition {
 func parseUnionDef(l *common.Lexer) *ast.Union {
 	union := &ast.Union{Loc: l.Location(), Name: l.ConsumeIdent()}
 
-	union.Directives = common.ParseDirectives(l)
+	union.Directives = common.ParseDirectives(l, true)
 	l.ConsumeToken('=')
 	if l.Peek() == '|' {
 		l.ConsumeToken('|')
@@ -624,7 +964,7 @@ func parseInputDef(l *common.Lexer) *ast.InputObject {
 	i := &ast.InputObject{}
 	i.Loc = l.Location()
 	i.Name = l.ConsumeIdent()
-	i.Directives = common.ParseDirectives(l)
+	i.Directives = common.ParseDirectives(l, true)
 	l.ConsumeToken('{')
 	for l.Peek() != '}' {
 		i.Values = append(i.Values, common.ParseInputValue(l))
@@ -636,14 +976,20 @@ func parseInputDef(l *common.Lexer) *ast.InputObject {
 func parseEnumDef(l *common.Lexer) *ast.EnumTypeDefinition {
 	enum := &ast.EnumTypeDefinition{Loc: l.Location(), Name: l.ConsumeIdent()}
 
-	enum.Directives = common.ParseDirectives(l)
+	enum.Directives = common.ParseDirectives(l, true)
 	l.ConsumeToken('{')
 	for l.Peek() != '}' {
+		desc, descIsSet := l.ConsumeDescription()
 		v := &ast.EnumValueDefinition{
-			Desc:       l.DescComment(),
+			Desc:       desc,
+			DescIsSet:  descIsSet,
 			Loc:        l.Location(),
 			EnumValue:  l.ConsumeIdent(),
-			Directives: common.ParseDirectives(l),
+			Directives: common.ParseDirectives(l, true),
+		}
+		switch v.EnumValue {
+		case "true", "false", "null":
+			l.SyntaxErrorAt(fmt.Sprintf("enum value %q is reserved and cannot be used", v.EnumValue), v.Loc)
 		}
 
 		enum.EnumValuesDefinition = append(enum.EnumValuesDefinition, v)
@@ -690,25 +1036,32 @@ func parseDirectiveDef(l *common.Lexer) *ast.DirectiveDefinition {
 	return d
 }
 
+func parseSchemaOperationTypes(s *ast.Schema, l *common.Lexer) {
+	l.ConsumeToken('{')
+	for l.Peek() != '}' {
+		ident := l.ConsumeIdentWithLoc()
+		l.ConsumeToken(':')
+		typ := l.ConsumeIdent()
+		if _, ok := s.EntryPointNames[ident.Name]; ok {
+			l.SyntaxErrorAt(fmt.Sprintf("there can be only one %q type in schema", ident.Name), ident.Loc)
+		}
+		s.EntryPointNames[ident.Name] = typ
+	}
+	l.ConsumeToken('}')
+}
+
 func parseExtension(s *ast.Schema, l *common.Lexer) {
 	loc := l.Location()
 	switch x := l.ConsumeIdent(); x {
 	case "schema":
 		s.Present = true
-		s.SchemaDefinition.Directives = append(s.SchemaDefinition.Directives, common.ParseDirectives(l)...)
+		s.SchemaDefinition.Directives = append(s.SchemaDefinition.Directives, common.ParseDirectives(l, true)...)
 		if l.Peek() == '{' { // in schema extensions the body is optional
-			l.ConsumeToken('{')
-			for l.Peek() != '}' {
-				name := l.ConsumeIdent()
-				l.ConsumeToken(':')
-				typ := l.ConsumeIdent()
-				s.EntryPointNames[name] = typ
-			}
-			l.ConsumeToken('}')
+			parseSchemaOperationTypes(s, l)
 		}
 
 	case "type":
-		obj := parseObjectDef(l)
+		obj := parseObject(l, true)
 		s.Extensions = append(s.Extensions, &ast.Extension{Type: obj, Loc: loc})
 
 	case "interface":
@@ -737,7 +1090,7 @@ func parseFieldsDef(l *common.Lexer) ast.FieldsDefinition {
 	var fields ast.FieldsDefinition
 	for l.Peek() != '}' {
 		f := &ast.FieldDefinition{}
-		f.Desc = l.DescComment()
+		f.Desc, f.DescIsSet = l.ConsumeDescription()
 		f.Loc = l.Location()
 		f.Name = l.ConsumeIdent()
 		if l.Peek() == '(' {
@@ -749,7 +1102,7 @@ func parseFieldsDef(l *common.Lexer) ast.FieldsDefinition {
 		}
 		l.ConsumeToken(':')
 		f.Type = common.ParseType(l)
-		f.Directives = common.ParseDirectives(l)
+		f.Directives = common.ParseDirectives(l, true)
 		fields = append(fields, f)
 	}
 	return fields

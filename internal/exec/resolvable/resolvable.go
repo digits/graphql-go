@@ -339,8 +339,8 @@ func (b *execBuilder) makeExec(t ast.Type, resolverType reflect.Type) (Resolvabl
 		return &Scalar{}, nil
 
 	case *ast.List:
-		if resolverType.Kind() != reflect.Slice {
-			return nil, fmt.Errorf("%s is not a slice", resolverType)
+		if k := resolverType.Kind(); k != reflect.Slice && k != reflect.Array {
+			return nil, fmt.Errorf("%s is not a slice or array", resolverType)
 		}
 		e := &List{}
 		if err := b.assignExec(&e.Elem, t.OfType, resolverType.Elem()); err != nil {
@@ -707,8 +707,7 @@ func fieldCount(t reflect.Type, count, tagsCount map[string]int) (map[string]int
 		return nil, nil
 	}
 
-	for i := 0; i < t.NumField(); i++ {
-		field := t.Field(i)
+	for field := range t.Fields() {
 		var fieldName, gt string
 		var hasTag bool
 		if gt, hasTag = field.Tag.Lookup("graphql"); hasTag && gt != "" {

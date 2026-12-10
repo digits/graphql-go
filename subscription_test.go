@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -122,6 +124,68 @@ func closedUpstreamNullable(rr ...*helloSaidNullableEventResolver) <-chan *hello
 	}
 	close(c)
 	return c
+}
+
+type variableLimitSubscriptionResolver struct {
+	called atomic.Bool
+}
+
+func (*variableLimitSubscriptionResolver) Hello() string { return "hello" }
+
+func (r *variableLimitSubscriptionResolver) Values(args struct{ Input *[]string }) <-chan string {
+	r.called.Store(true)
+	ch := make(chan string)
+	close(ch)
+	return ch
+}
+
+func TestSubscriptionVariableValidationErrorLimit(t *testing.T) {
+	const maxErrors = 20
+	resolver := &variableLimitSubscriptionResolver{}
+	schema := graphql.MustParseSchema(`
+		type Query { hello: String! }
+		type Subscription { values(input: [String!]): String! }
+	`, resolver)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	responses, err := schema.Subscribe(ctx,
+		`subscription ($input: [String!]) { values(input: $input) }`,
+		"", map[string]any{"input": make([]any, 100)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case value, ok := <-responses:
+		if !ok {
+			t.Fatal("subscription closed without a validation response")
+		}
+		response, ok := value.(*graphql.Response)
+		if !ok {
+			t.Fatalf("unexpected subscription response type %T", value)
+		}
+		if len(response.Errors) != maxErrors+1 {
+			t.Fatalf("expected %d validation errors including the limit error, got %d", maxErrors+1, len(response.Errors))
+		}
+		if response.Errors[maxErrors].Rule != "MaxVariableValidationErrors" {
+			t.Errorf("expected final error rule MaxVariableValidationErrors, got %q", response.Errors[maxErrors].Rule)
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for the validation response")
+	}
+
+	select {
+	case _, ok := <-responses:
+		if ok {
+			t.Error("expected subscription channel to close after the validation response")
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for the subscription channel to close")
+	}
+	if resolver.called.Load() {
+		t.Error("subscription resolver was called for invalid variables")
+	}
 }
 
 func TestSchemaSubscribe(t *testing.T) {
@@ -644,6 +708,57 @@ func TestSchemaSubscribe_CustomResolverTimeout_Synctest(t *testing.T) {
 	})
 }
 
+type timeoutWhileUnreadRoot struct {
+	Name   string
+	events <-chan *timeoutWhileUnreadEvent
+}
+
+func (r *timeoutWhileUnreadRoot) Event() <-chan *timeoutWhileUnreadEvent {
+	return r.events
+}
+
+type timeoutWhileUnreadEvent struct {
+	entered chan struct{}
+}
+
+func (e *timeoutWhileUnreadEvent) Value(ctx context.Context) string {
+	if e.entered != nil {
+		close(e.entered)
+		<-ctx.Done()
+	}
+	return "ok"
+}
+
+func TestSchemaSubscribe_CancelWhileTimeoutErrorPending(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		entered := make(chan struct{})
+		events := make(chan *timeoutWhileUnreadEvent, 2)
+		events <- &timeoutWhileUnreadEvent{}
+		events <- &timeoutWhileUnreadEvent{entered: entered}
+		close(events)
+
+		s := graphql.MustParseSchema(`
+			type Query { name: String! }
+			type Subscription { event: Event! }
+			type Event { value: String! }
+		`, &timeoutWhileUnreadRoot{events: events},
+			graphql.UseFieldResolvers(),
+			graphql.SubscribeResolverTimeout(time.Second))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		responses, err := s.Subscribe(ctx, `subscription { event { value } }`, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = responses // Deliberately leave the first response unread.
+
+		<-entered
+		synctest.Wait()
+		cancel()
+	})
+}
+
 func TestSchemaSubscribe_MaxQueryLength(t *testing.T) {
 	s := graphql.MustParseSchema(schema, &rootResolver{}, graphql.MaxQueryLength(25))
 	query := `
@@ -695,5 +810,109 @@ func TestSchemaSubscribe_PanicInResolver(t *testing.T) {
 		ExpectedResults: []gqltesting.TestResponse{
 			{Errors: []*qerrors.QueryError{{Message: "panic occurred: subscriptionsPanicInResolver"}}},
 		},
+	})
+}
+
+type limitSubscriptionResolver struct {
+	calls atomic.Int32
+}
+
+func (r *limitSubscriptionResolver) Hello() string { return "hello" }
+
+func (r *limitSubscriptionResolver) HelloSaid(ctx context.Context) <-chan *helloSaidEventResolver {
+	r.calls.Add(1)
+	c := make(chan *helloSaidEventResolver, 1)
+	c <- &helloSaidEventResolver{msg: "Hello world!"}
+	close(c)
+	return c
+}
+
+func subscriptionFragmentChainQuery(n int) string {
+	var b strings.Builder
+	b.WriteString("fragment f0 on Subscription { helloSaid { msg } }\n")
+	for i := 1; i <= n; i++ {
+		fmt.Fprintf(&b, "fragment f%d on Subscription { ...f%d ...f%d }\n", i, i-1, i-1)
+	}
+	fmt.Fprintf(&b, "subscription { ...f%d }", n)
+	return b.String()
+}
+
+func TestSubscribeMaxSelections(t *testing.T) {
+	const sdl = `
+		schema { query: Query subscription: Subscription }
+		type Query { hello: String! }
+		type Subscription { helloSaid: HelloSaidEvent! }
+		type HelloSaidEvent { msg: String! }
+	`
+
+	collect := func(t *testing.T, c <-chan any) []*graphql.Response {
+		t.Helper()
+		var got []*graphql.Response
+		timeout := time.After(5 * time.Second)
+		for {
+			select {
+			case v, ok := <-c:
+				if !ok {
+					return got
+				}
+				got = append(got, v.(*graphql.Response))
+			case <-timeout:
+				t.Fatal("response channel was not closed")
+			}
+		}
+	}
+
+	t.Run("over limit returns an error and does not call the resolver", func(t *testing.T) {
+		res := &limitSubscriptionResolver{}
+		s := graphql.MustParseSchema(sdl, res)
+
+		c, err := s.Subscribe(context.Background(), subscriptionFragmentChainQuery(17), "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := collect(t, c)
+		if len(got) != 1 || len(got[0].Errors) != 1 || !errors.Is(got[0].Errors[0], graphql.ErrTooManySelections) {
+			t.Fatalf("expected a single ErrTooManySelections response, got: %+v", got)
+		}
+		if n := res.calls.Load(); n != 0 {
+			t.Fatalf("subscription resolver was called %d times, want 0", n)
+		}
+	})
+
+	t.Run("custom limit is propagated", func(t *testing.T) {
+		res := &limitSubscriptionResolver{}
+		s := graphql.MustParseSchema(sdl, res, graphql.MaxSelections(5))
+
+		c, err := s.Subscribe(context.Background(), subscriptionFragmentChainQuery(3), "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := collect(t, c)
+		if len(got) != 1 || len(got[0].Errors) != 1 || !errors.Is(got[0].Errors[0], graphql.ErrTooManySelections) {
+			t.Fatalf("expected a single ErrTooManySelections response, got: %+v", got)
+		}
+		if n := res.calls.Load(); n != 0 {
+			t.Fatalf("subscription resolver was called %d times, want 0", n)
+		}
+	})
+
+	t.Run("under limit delivers events", func(t *testing.T) {
+		res := &limitSubscriptionResolver{}
+		s := graphql.MustParseSchema(sdl, res)
+
+		c, err := s.Subscribe(context.Background(), subscriptionFragmentChainQuery(3), "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := collect(t, c)
+		if len(got) != 1 || len(got[0].Errors) != 0 {
+			t.Fatalf("expected a single successful response, got: %+v", got)
+		}
+		if want := `{"helloSaid":{"msg":"Hello world!"}}`; string(got[0].Data) != want {
+			t.Fatalf("got %s, want %s", got[0].Data, want)
+		}
+		if n := res.calls.Load(); n != 1 {
+			t.Fatalf("subscription resolver was called %d times, want 1", n)
+		}
 	})
 }

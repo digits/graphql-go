@@ -30,8 +30,8 @@ func (s *Schema) Subscribe(ctx context.Context, queryString string, operationNam
 }
 
 func (s *Schema) subscribe(ctx context.Context, queryString string, operationName string, variables map[string]any, res *resolvable.Schema) <-chan any {
-	if s.maxQueryLength > 0 && len(queryString) > s.maxQueryLength {
-		return sendAndReturnClosed(&Response{Errors: []*qerrors.QueryError{qerrors.Errorf("query length %d exceeds the maximum allowed query length of %d bytes", len(queryString), s.maxQueryLength)}})
+	if err := s.validateMaxQueryLenght(queryString); err != nil {
+		return sendAndReturnClosed(&Response{Errors: []*qerrors.QueryError{err}})
 	}
 
 	doc, qErr := query.Parse(queryString)
@@ -40,7 +40,7 @@ func (s *Schema) subscribe(ctx context.Context, queryString string, operationNam
 	}
 
 	validationFinish := s.validationTracer.TraceValidation(ctx)
-	errs := validation.Validate(s.schema, doc, variables, s.maxDepth, s.overlapPairLimit, s.validateDeprecated)
+	errs := validation.ValidateForOperation(s.schema, doc, variables, s.maxDepth, s.overlapPairLimit, s.validateDeprecated, operationName)
 	validationFinish(errs)
 	if len(errs) != 0 {
 		return sendAndReturnClosed(&Response{Errors: errs})
@@ -53,9 +53,10 @@ func (s *Schema) subscribe(ctx context.Context, queryString string, operationNam
 
 	r := &exec.Request{
 		Request: selected.Request{
-			Doc:    doc,
-			Vars:   variables,
-			Schema: s.schema,
+			Doc:           doc,
+			Vars:          variables,
+			Schema:        s.schema,
+			MaxSelections: s.maxSelections,
 		},
 		Limiter:                  make(chan struct{}, s.maxParallelism),
 		Tracer:                   s.tracer,

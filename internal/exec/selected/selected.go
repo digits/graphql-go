@@ -2,6 +2,7 @@ package selected
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"reflect"
 	"sync"
@@ -21,7 +22,37 @@ type Request struct {
 	Mu                 sync.Mutex
 	Errs               []*errors.QueryError
 	AllowIntrospection bool
+
+	// MaxSelections caps the number of selections processed while flattening
+	// the operation. Zero or a negative value means DefaultMaxSelections.
+	MaxSelections int
+
+	// expanded counts the selections processed while flattening the operation.
+	expanded int
 }
+
+// DefaultMaxSelections bounds the number of selections processed while
+// flattening one operation. Fragment spreads are expanded by value, so a
+// chain of fragments can otherwise grow exponentially with document size.
+const DefaultMaxSelections = 100_000
+
+// ErrTooManySelections is wrapped by the error returned when an operation
+// expands to more selections than allowed.
+var ErrTooManySelections = stderrors.New("too many selections")
+
+func (r *Request) limit() int {
+	if r.MaxSelections <= 0 {
+		return DefaultMaxSelections
+	}
+	return r.MaxSelections
+}
+
+type extendedErr interface {
+	Error() string
+	Extensions() map[string]any
+}
+
+type selectionLimitPanic struct{}
 
 func (r *Request) AddError(err *errors.QueryError) {
 	r.Mu.Lock()
@@ -29,7 +60,18 @@ func (r *Request) AddError(err *errors.QueryError) {
 	r.Mu.Unlock()
 }
 
-func ApplyOperation(r *Request, s *resolvable.Schema, op *ast.OperationDefinition) []Selection {
+func ApplyOperation(r *Request, s *resolvable.Schema, op *ast.OperationDefinition) (sels []Selection, err *errors.QueryError) {
+	defer func() {
+		if v := recover(); v != nil {
+			if _, ok := v.(selectionLimitPanic); !ok {
+				panic(v)
+			}
+			sels, err = nil, &errors.QueryError{
+				Err:     ErrTooManySelections,
+				Message: fmt.Sprintf("query expands to too many selections (limit %d)", r.limit()),
+			}
+		}
+	}()
 	var obj *resolvable.Object
 	switch op.Type {
 	case query.Query:
@@ -39,7 +81,7 @@ func ApplyOperation(r *Request, s *resolvable.Schema, op *ast.OperationDefinitio
 	case query.Subscription:
 		obj = s.Subscription.(*resolvable.Object)
 	}
-	return applySelectionSet(r, s, obj, op.Selections)
+	return applySelectionSet(r, s, obj, op.Selections), nil
 }
 
 type Selection interface {
@@ -49,6 +91,7 @@ type Selection interface {
 type SchemaField struct {
 	resolvable.Field
 	Alias       string
+	Loc         errors.Location
 	Args        map[string]any
 	PackedArgs  reflect.Value
 	Sels        []Selection
@@ -76,6 +119,10 @@ func (*TypenameField) isSelection() {}
 
 func applySelectionSet(r *Request, s *resolvable.Schema, e *resolvable.Object, sels []ast.Selection) (flattenedSels []Selection) {
 	for _, sel := range sels {
+		r.expanded++
+		if r.expanded > r.limit() {
+			panic(selectionLimitPanic{})
+		}
 		switch sel := sel.(type) {
 		case *ast.Field:
 			field := sel
@@ -97,6 +144,7 @@ func applySelectionSet(r *Request, s *resolvable.Schema, e *resolvable.Object, s
 					flattenedSels = append(flattenedSels, &SchemaField{
 						Field:       s.FieldSchema,
 						Alias:       field.Alias.Name,
+						Loc:         field.Name.Loc,
 						Sels:        applySelectionSet(r, s, s.Meta.Schema, field.SelectionSet),
 						Async:       true,
 						FixedResult: reflect.ValueOf(introspection.WrapSchema(r.Schema)),
@@ -121,6 +169,7 @@ func applySelectionSet(r *Request, s *resolvable.Schema, e *resolvable.Object, s
 					flattenedSels = append(flattenedSels, &SchemaField{
 						Field:       s.FieldType,
 						Alias:       field.Alias.Name,
+						Loc:         field.Name.Loc,
 						Sels:        applySelectionSet(r, s, s.Type, field.SelectionSet),
 						Async:       true,
 						FixedResult: reflect.ValueOf(resolvedType),
@@ -142,7 +191,11 @@ func applySelectionSet(r *Request, s *resolvable.Schema, e *resolvable.Object, s
 					var err error
 					packedArgs, err = fe.ArgsPacker.Pack(args)
 					if err != nil {
-						r.AddError(errors.Errorf("%s", err))
+						qErr := errors.Errorf("%s", err)
+						if ex, ok := stderrors.AsType[extendedErr](err); ok {
+							qErr.Extensions = ex.Extensions()
+						}
+						r.AddError(qErr)
 						return
 					}
 				}
@@ -151,6 +204,7 @@ func applySelectionSet(r *Request, s *resolvable.Schema, e *resolvable.Object, s
 				flattenedSels = append(flattenedSels, &SchemaField{
 					Field:      *fe,
 					Alias:      field.Alias.Name,
+					Loc:        field.Alias.Loc,
 					Args:       args,
 					PackedArgs: packedArgs,
 					Sels:       fieldSels,
@@ -186,7 +240,7 @@ func applyFragment(r *Request, s *resolvable.Schema, e *resolvable.Object, frag 
 		if !ok && frag.On.Name != "" {
 			a, ok2 := e.TypeAssertions[frag.On.Name]
 			if !ok2 {
-				panic(fmt.Errorf("%q does not implement %q", frag.On, e.Name)) // TODO proper error handling
+				panic(fmt.Errorf("%q does not implement %q", frag.On.Name, e.Name)) // TODO proper error handling
 			}
 
 			return []Selection{&TypeAssertion{
@@ -214,7 +268,7 @@ func applyFragment(r *Request, s *resolvable.Schema, e *resolvable.Object, frag 
 				}
 			}
 			if len(sels) == 0 {
-				panic(fmt.Errorf("%q does not implement %q", e.Name, frag.On)) // TODO proper error handling
+				panic(fmt.Errorf("%q does not implement %q", e.Name, frag.On.Name)) // TODO proper error handling
 			}
 			return sels
 		}
@@ -233,6 +287,10 @@ func applyInterfaceFragment(r *Request, s *resolvable.Schema, e *resolvable.Obje
 		case *ast.InlineFragment:
 			if sel.On.Name != e.Name {
 				if _, ok := e.Interfaces[sel.On.Name]; !ok {
+					r.expanded++
+					if r.expanded > r.limit() {
+						panic(selectionLimitPanic{})
+					}
 					continue
 				}
 			}
@@ -241,6 +299,10 @@ func applyInterfaceFragment(r *Request, s *resolvable.Schema, e *resolvable.Obje
 			f := &r.Doc.Fragments.Get(sel.Name.Name).Fragment
 			if f.On.Name != e.Name {
 				if _, ok := e.Interfaces[f.On.Name]; !ok {
+					r.expanded++
+					if r.expanded > r.limit() {
+						panic(selectionLimitPanic{})
+					}
 					continue
 				}
 			}

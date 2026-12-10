@@ -38,6 +38,7 @@ var introspectionQuery = `
       directives {
         name
         description
+        isRepeatable
         locations
         args(includeDeprecated: true) {
           ...InputValue
@@ -49,6 +50,7 @@ var introspectionQuery = `
     kind
     name
     description
+    specifiedByURL
     fields(includeDeprecated: true) {
       name
       description
@@ -109,6 +111,14 @@ var introspectionQuery = `
                 ofType {
                   kind
                   name
+                  ofType {
+                    kind
+                    name
+                    ofType {
+                      kind
+                      name
+                    }
+                  }
                 }
               }
             }

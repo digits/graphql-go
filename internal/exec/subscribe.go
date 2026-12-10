@@ -1,7 +1,6 @@
 package exec
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -26,7 +25,11 @@ func (r *Request) Subscribe(ctx context.Context, s *resolvable.Schema, op *ast.O
 	func() {
 		defer r.handlePanic(ctx)
 
-		sels := selected.ApplyOperation(&r.Request, s, op)
+		sels, applyErr := selected.ApplyOperation(&r.Request, s, op)
+		if applyErr != nil {
+			err = applyErr
+			return
+		}
 		var fields []*fieldToExec
 		collectFieldsToResolve(sels, s, s.SubscriptionResolver, &fields, make(map[string]*fieldToExec))
 		f = fields[0]
@@ -109,9 +112,10 @@ func (r *Request) Subscribe(ctx context.Context, s *resolvable.Schema, op *ast.O
 
 				subR := &Request{
 					Request: selected.Request{
-						Doc:    r.Doc,
-						Vars:   r.Vars,
-						Schema: r.Schema,
+						Doc:           r.Doc,
+						Vars:          r.Vars,
+						Schema:        r.Schema,
+						MaxSelections: r.MaxSelections,
 					},
 					Limiter:                 r.Limiter,
 					Tracer:                  r.Tracer,
@@ -120,7 +124,7 @@ func (r *Request) Subscribe(ctx context.Context, s *resolvable.Schema, op *ast.O
 					MaxPooledBufferCapacity: r.MaxPooledBufferCapacity,
 					PanicHandler:            r.PanicHandler,
 				}
-				var out bytes.Buffer
+				var out output
 				func() {
 					timeout := r.SubscribeResolverTimeout
 					if timeout == 0 {
@@ -136,7 +140,7 @@ func (r *Request) Subscribe(ctx context.Context, s *resolvable.Schema, op *ast.O
 
 						buf := subR.acquireBuffer()
 						defer subR.releaseBuffer(buf)
-						subR.execSelectionSet(subCtx, f.sels, f.field.Type, &pathSegment{nil, f.field.Alias}, s, resp, buf)
+						subR.execSelectionSet(subCtx, f.sels, f.field.Type, &pathSegment{value: f.field.Alias, loc: f.field.Loc}, s, resp, buf)
 
 						propagateChildError := false
 						if _, nonNullChild := f.field.Type.(*ast.NonNull); nonNullChild && resolvedToNull(buf) {
@@ -145,13 +149,16 @@ func (r *Request) Subscribe(ctx context.Context, s *resolvable.Schema, op *ast.O
 
 						if !propagateChildError {
 							fmt.Fprintf(&out, `{"%s":`, f.field.Alias)
-							out.Write(buf.Bytes())
+							out.writeOutput(buf)
 							out.WriteString(`}`)
 						}
 					}()
 
 					if err := subCtx.Err(); err != nil {
-						c <- &Response{Errors: []*errors.QueryError{errors.Errorf("%s", err)}}
+						select {
+						case c <- &Response{Errors: []*errors.QueryError{errors.Errorf("%s", err)}}:
+						case <-ctx.Done():
+						}
 						return
 					}
 
@@ -159,7 +166,7 @@ func (r *Request) Subscribe(ctx context.Context, s *resolvable.Schema, op *ast.O
 					// TODO: maybe block until sent?
 					select {
 					case <-subCtx.Done():
-					case c <- &Response{Data: out.Bytes(), Errors: subR.Errs}:
+					case c <- &Response{Data: out.bytes(), Errors: subR.Errs}:
 					}
 				}()
 			}

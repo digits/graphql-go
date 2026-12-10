@@ -80,6 +80,9 @@ The method has up to two arguments:
 - Optional `context.Context` argument.
 - Mandatory `*struct { ... }` argument if the corresponding GraphQL field has arguments. The names of the struct fields have to be [exported](https://golang.org/ref/spec#Exported_identifiers) and have to match the names of the GraphQL arguments in a non-case-sensitive way.
 
+Argument and input object struct fields can instead specify an exact GraphQL name with a `graphql` tag, such as ``ItemIdentifier string `graphql:"itemID"` ``. A matching tag takes precedence over a field name.
+Tagged input fields promoted through an embedded pointer are not supported.
+
 The method has up to two results:
 
 - The GraphQL field's value as determined by the resolver.
@@ -151,9 +154,10 @@ schema := graphql.MustParseSchema(sdl, &RootResolver{}, nil)
 
 ### Schema Options
 
-- `UseStringDescriptions()` enables schema/type-system description strings (double and triple quoted). When this is not enabled, schema comments are parsed as descriptions instead.
+- `UseStringDescriptions()` enables schema/type-system description strings (double and triple quoted). Explicitly empty descriptions are reported as empty strings in introspection; absent descriptions are `null`. When this is not enabled, schema comments are parsed as descriptions instead.
 - `UseFieldResolvers()` specifies whether to use struct field resolvers.
 - `MaxDepth(n int)` specifies the maximum field nesting depth in a query. The default is 0 which disables max depth checking.
+- `MaxQueryLength(n int)` specifies the maximum allowed query length in bytes. The default is 0 which disables max length checking. It is highly recommended to set this option when accepting queries from untrusted clients.
 - `MaxParallelism(n int)` specifies the maximum number of resolvers per request allowed to run in parallel. The default is 10.
 - `MaxPooledBufferCap(n int)` specifies the maximum buffer capacity of buffers stored in the internal memory pool. Defaults to 16KB. Buffers larger than this limit are discarded instead of pooled.
 - `Tracer(tracer trace.Tracer)` is used to trace queries and fields. It defaults to `noop.Tracer`.
@@ -162,7 +166,7 @@ schema := graphql.MustParseSchema(sdl, &RootResolver{}, nil)
 - `DisableIntrospection()` disables introspection queries.
 - `DisableFieldSelections()` disables capturing child field selections used by helper APIs (see below).
 - `DisableMemoryPooling()` disables internal execution-path memory pooling. Pooling is enabled by default; this option is intended for diagnostics and benchmark comparisons.
-- `OverlapValidationLimit(n int)` sets a hard cap on examined overlap pairs during validation; exceeding it emits `OverlapValidationLimitExceeded` error.
+- `OverlapValidationLimit(n int)` limits overlap pair comparisons across an entire document, including fragments and repeated comparisons. The default is 100,000; zero and negative values select the default. Use a very large value such as `math.MaxInt` for effectively no limit. Exceeding the limit emits an `OverlapValidationLimitExceeded` error.
 
 ### Field Selection Inspection Helpers
 

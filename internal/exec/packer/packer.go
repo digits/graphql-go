@@ -8,7 +8,6 @@ import (
 
 	"github.com/graph-gophers/graphql-go/ast"
 	"github.com/graph-gophers/graphql-go/decode"
-	"github.com/graph-gophers/graphql-go/errors"
 )
 
 type packer interface {
@@ -179,12 +178,31 @@ func (b *Builder) MakeStructPacker(values []*ast.InputValueDefinition, typ refle
 	var fields []*structPackerField
 	for _, v := range values {
 		name := v.Name.Name
-		fe := &structPackerField{name: name, def: v.Default}
+		fe := &structPackerField{name: name, def: v.Default, typ: v.Type}
 		fx := func(n string) bool {
 			return strings.EqualFold(stripUnderscore(n), stripUnderscore(name))
 		}
 
-		sf, ok := structType.FieldByNameFunc(fx)
+		var sf reflect.StructField
+		ok := false
+		for _, field := range reflect.VisibleFields(structType) {
+			if tag, tagged := field.Tag.Lookup("graphql"); tagged && tag == name {
+				if ok {
+					return nil, fmt.Errorf("%s has multiple fields with graphql tag %q", typ, name)
+				}
+				parent := structType
+				for _, i := range field.Index[:len(field.Index)-1] {
+					parent = parent.Field(i).Type
+					if parent.Kind() == reflect.Pointer {
+						return nil, fmt.Errorf("field %q with graphql tag %q is embedded through a pointer", field.Name, name)
+					}
+				}
+				sf, ok = field, true
+			}
+		}
+		if !ok {
+			sf, ok = structType.FieldByNameFunc(fx)
+		}
 		if !ok {
 			return nil, fmt.Errorf("%s does not define field %q (hint: missing `args struct { ... }` wrapper for field arguments, or missing field on input struct)", typ, name)
 		}
@@ -233,6 +251,7 @@ type structPackerField struct {
 	index  []int
 	def    ast.Value
 	packer packer
+	typ    ast.Type
 }
 
 func (p *StructPacker) Pack(value any) (reflect.Value, error) {
@@ -246,7 +265,7 @@ func (p *StructPacker) Pack(value any) (reflect.Value, error) {
 		if value, ok := values[f.name]; ok {
 			packed, err := f.packer.Pack(value)
 			if err != nil {
-				return reflect.Value{}, err
+				return reflect.Value{}, fmt.Errorf("%q of type %q: %w", f.name, f.typ, err)
 			}
 			v.Elem().FieldByIndex(f.index).Set(packed)
 		}
@@ -310,7 +329,7 @@ type ValuePacker struct {
 
 func (p *ValuePacker) Pack(value any) (reflect.Value, error) {
 	if value == nil {
-		return reflect.Value{}, errors.Errorf("got null for non-null")
+		return reflect.Value{}, fmt.Errorf("got null for non-null")
 	}
 
 	coerced, err := UnmarshalInput(p.ValueType, value)
@@ -326,7 +345,7 @@ type unmarshalerPacker struct {
 
 func (p *unmarshalerPacker) Pack(value any) (reflect.Value, error) {
 	if value == nil && !isNullable(p.ValueType) {
-		return reflect.Value{}, errors.Errorf("got null for non-null")
+		return reflect.Value{}, fmt.Errorf("got null for non-null")
 	}
 
 	v := reflect.New(p.ValueType)

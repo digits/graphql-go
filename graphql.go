@@ -102,6 +102,7 @@ func (s *Schema) Clone(resolver any, opts ...SchemaOpt) (*Schema, error) {
 		panicHandler:             s.panicHandler,
 		allowIntrospection:       s.allowIntrospection,
 		maxQueryLength:           s.maxQueryLength,
+		maxSelections:            s.maxSelections,
 		maxPooledBufferCapacity:  s.maxPooledBufferCapacity,
 		maxDepth:                 s.maxDepth,
 		useStringDescriptions:    s.useStringDescriptions,
@@ -183,6 +184,7 @@ type Schema struct {
 	allowIntrospection       func(ctx context.Context) bool
 	maxQueryLength           int
 	maxDepth                 int
+	maxSelections            int
 	maxParallelism           int
 	tracer                   tracer.Tracer
 	validationTracer         tracer.ValidationTracer
@@ -287,6 +289,24 @@ func MaxPooledBufferCap(n int) SchemaOpt {
 	}
 }
 
+// ErrTooManySelections is wrapped by the query error returned when an operation expands
+// to more selections than allowed by MaxSelections. Use errors.Is to detect it.
+var ErrTooManySelections = selected.ErrTooManySelections
+
+// MaxSelections specifies the maximum number of selections an operation may expand to
+// after fragment spreads are resolved. This protects against documents with chains of
+// fragments that expand exponentially. The default is 100000. Unlike MaxDepth and MaxQueryLength,
+// zero and negative values do not disable the check; they select the default. Use a very large
+// value such as math.MaxInt for effectively no limit.
+func MaxSelections(n int) SchemaOpt {
+	if n <= 0 {
+		n = 0
+	}
+	return func(s *Schema) {
+		s.maxSelections = n
+	}
+}
+
 // MaxDepth specifies the maximum field nesting depth in a query. The default is 0 which disables max depth checking.
 func MaxDepth(n int) SchemaOpt {
 	return func(s *Schema) {
@@ -308,10 +328,11 @@ func MaxQueryLength(n int) SchemaOpt {
 	}
 }
 
-// OverlapValidationLimit caps the number of overlapping selection pairs that will be examined
-// during validation of a single operation (including fragments). A value of 0 disables the cap.
-// When the cap is exceeded validation aborts early with an error (rule: OverlapValidationLimitExceeded)
-// to protect against maliciously constructed queries designed to exhaust memory/CPU.
+// OverlapValidationLimit caps the number of overlapping selection pair comparisons during
+// validation of an entire document, including fragments and repeated comparisons. The default
+// is 100000. Zero and negative values select the default; use a very large value such as
+// math.MaxInt for effectively no limit. When the limit is exceeded, validation aborts with
+// an OverlapValidationLimitExceeded error to protect against excessive memory and CPU use.
 func OverlapValidationLimit(n int) SchemaOpt {
 	return func(s *Schema) { s.overlapPairLimit = n }
 }
@@ -410,6 +431,10 @@ func (s *Schema) Validate(queryString string) []*errors.QueryError {
 
 // ValidateWithVariables validates the given query with the schema and the input variables.
 func (s *Schema) ValidateWithVariables(queryString string, variables map[string]any) []*errors.QueryError {
+	if err := s.validateMaxQueryLenght(queryString); err != nil {
+		return []*errors.QueryError{err}
+	}
+
 	doc, qErr := query.Parse(queryString)
 	if qErr != nil {
 		return []*errors.QueryError{qErr}
@@ -433,8 +458,8 @@ func (s *Schema) Exec(ctx context.Context, queryString string, operationName str
 }
 
 func (s *Schema) exec(ctx context.Context, queryString string, operationName string, variables map[string]any, res *resolvable.Schema) *Response {
-	if s.maxQueryLength > 0 && len(queryString) > s.maxQueryLength {
-		return &Response{Errors: []*errors.QueryError{errors.Errorf("query length %d exceeds the maximum allowed query length of %d bytes", len(queryString), s.maxQueryLength)}}
+	if err := s.validateMaxQueryLenght(queryString); err != nil {
+		return &Response{Errors: []*errors.QueryError{err}}
 	}
 	doc, qErr := query.Parse(queryString)
 	if qErr != nil {
@@ -442,7 +467,7 @@ func (s *Schema) exec(ctx context.Context, queryString string, operationName str
 	}
 
 	validationFinish := s.validationTracer.TraceValidation(ctx)
-	errs := validation.Validate(s.schema, doc, variables, s.maxDepth, s.overlapPairLimit, s.validateDeprecated)
+	errs := validation.ValidateForOperation(s.schema, doc, variables, s.maxDepth, s.overlapPairLimit, s.validateDeprecated, operationName)
 	validationFinish(errs)
 	if len(errs) != 0 {
 		return &Response{Errors: errs}
@@ -484,6 +509,7 @@ func (s *Schema) exec(ctx context.Context, queryString string, operationName str
 			Doc:                doc,
 			Vars:               variables,
 			Schema:             s.schema,
+			MaxSelections:      s.maxSelections,
 			AllowIntrospection: s.allowIntrospection == nil || s.allowIntrospection(ctx), // allow introspection by default, i.e. when allowIntrospection is nil
 		},
 		Limiter:                 make(chan struct{}, s.maxParallelism),
@@ -513,6 +539,13 @@ func (s *Schema) exec(ctx context.Context, queryString string, operationName str
 	}
 }
 
+func (s *Schema) validateMaxQueryLenght(queryString string) *errors.QueryError {
+	if s.maxQueryLength > 0 && len(queryString) > s.maxQueryLength {
+		return errors.Errorf("query length %d exceeds the maximum allowed query length of %d bytes", len(queryString), s.maxQueryLength)
+	}
+	return nil
+}
+
 func (s *Schema) validateSchema() error {
 	// https://graphql.github.io/graphql-spec/June2018/#sec-Root-Operation-Types
 	// > The query root operation type must be provided and must be an Object type.
@@ -528,6 +561,34 @@ func (s *Schema) validateSchema() error {
 	// > support subscriptions. If it is provided, it must be an Object type.
 	if err := validateRootOp(s.schema, "subscription", false); err != nil {
 		return err
+	}
+
+	rootOps := []struct {
+		name string
+		typ  ast.NamedType
+	}{
+		{name: "query", typ: s.schema.RootOperationTypes["query"]},
+		{name: "mutation", typ: s.schema.RootOperationTypes["mutation"]},
+		{name: "subscription", typ: s.schema.RootOperationTypes["subscription"]},
+	}
+	operationsByType := make(map[string][]string, len(rootOps))
+	var duplicateType string
+	for _, op := range rootOps {
+		if op.typ == nil {
+			continue
+		}
+		typeName := op.typ.TypeName()
+		operationsByType[typeName] = append(operationsByType[typeName], op.name)
+		if len(operationsByType[typeName]) == 2 {
+			duplicateType = typeName
+		}
+	}
+	if duplicateType != "" {
+		operations := operationsByType[duplicateType]
+		if len(operations) == 3 {
+			return fmt.Errorf("query, mutation, and subscription root types must all be different types if provided, all are set to %q", duplicateType)
+		}
+		return fmt.Errorf("root operation types %s and %s must be different, both are set to %q", operations[0], operations[1], duplicateType)
 	}
 	return nil
 }

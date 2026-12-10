@@ -92,7 +92,10 @@ func (r *Type) Description() *string {
 	if named, ok := r.typ.(ast.NamedType); ok {
 		desc := named.Description()
 		if desc == "" {
-			return nil
+			present, ok := named.(interface{ DescriptionIsSet() bool })
+			if !ok || !present.DescriptionIsSet() {
+				return nil
+			}
 		}
 		return &desc
 	}
@@ -120,13 +123,18 @@ func (r *Type) Fields(args *struct{ IncludeDeprecated bool }) *[]*Field {
 }
 
 func (r *Type) Interfaces() *[]*Type {
-	t, ok := r.typ.(*ast.ObjectTypeDefinition)
-	if !ok {
+	var interfaces []*ast.InterfaceTypeDefinition
+	switch t := r.typ.(type) {
+	case *ast.ObjectTypeDefinition:
+		interfaces = t.Interfaces
+	case *ast.InterfaceTypeDefinition:
+		interfaces = t.Interfaces
+	default:
 		return nil
 	}
 
-	l := make([]*Type, len(t.Interfaces))
-	for i, intf := range t.Interfaces {
+	l := make([]*Type, len(interfaces))
+	for i, intf := range interfaces {
 		l[i] = &Type{intf}
 	}
 	return &l
@@ -214,7 +222,7 @@ func (r *Field) Name() string {
 }
 
 func (r *Field) Description() *string {
-	if r.field.Desc == "" {
+	if r.field.Desc == "" && !r.field.DescIsSet {
 		return nil
 	}
 	return &r.field.Desc
@@ -256,7 +264,7 @@ func (r *InputValue) Name() string {
 }
 
 func (r *InputValue) Description() *string {
-	if r.value.Desc == "" {
+	if r.value.Desc == "" && !r.value.DescIsSet {
 		return nil
 	}
 	return &r.value.Desc
@@ -296,7 +304,7 @@ func (r *EnumValue) Name() string {
 }
 
 func (r *EnumValue) Description() *string {
-	if r.value.Desc == "" {
+	if r.value.Desc == "" && !r.value.DescIsSet {
 		return nil
 	}
 	return &r.value.Desc
@@ -324,10 +332,14 @@ func (r *Directive) Name() string {
 }
 
 func (r *Directive) Description() *string {
-	if r.directive.Desc == "" {
+	if r.directive.Desc == "" && !r.directive.DescIsSet {
 		return nil
 	}
 	return &r.directive.Desc
+}
+
+func (r *Directive) IsRepeatable() bool {
+	return r.directive.Repeatable
 }
 
 func (r *Directive) Locations() []string {

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -78,6 +80,69 @@ type echoResolver struct{}
 
 func (r *echoResolver) Echo(args struct{ Value *string }) *string {
 	return args.Value
+}
+
+type numericLiteralScalar struct{}
+
+func (*numericLiteralScalar) ImplementsGraphQLType(name string) bool {
+	return name == "NumericLiteralScalar"
+}
+func (*numericLiteralScalar) UnmarshalGraphQL(any) error { return nil }
+
+type numericLiteralResolver struct{}
+
+func (*numericLiteralResolver) Plain(args struct{ N int32 }) string { return "ok" }
+func (*numericLiteralResolver) Custom(args struct{ N numericLiteralScalar }) string {
+	return "ok"
+}
+func (*numericLiteralResolver) Tick(args struct{ N int32 }) <-chan int32 { return nil }
+
+func TestInvalidNumericLiteralsReturnErrors(t *testing.T) {
+	schema := graphql.MustParseSchema(`
+		scalar NumericLiteralScalar
+		type Query {
+			plain(n: Int!): String!
+			custom(n: NumericLiteralScalar!): String!
+		}
+		type Subscription { tick(n: Int!): Int! }
+	`, &numericLiteralResolver{})
+
+	for _, literal := range []string{"0x10", "0b11", "0o17", "1_0", "99999999999999999999", "1e999", "-true"} {
+		for _, query := range []string{
+			`{ custom(n: ` + literal + `) }`,
+			`query($n: NumericLiteralScalar = ` + literal + `) { custom(n: $n) }`,
+			`{ a: plain(n: ` + literal + `) ... on Query { a: plain(n: ` + literal + `) } }`,
+			`{ a: custom(n: ` + literal + `) ... on Query { a: custom(n: ` + literal + `) } }`,
+		} {
+			t.Run(query, func(t *testing.T) {
+				if errs := schema.Validate(query); len(errs) == 0 {
+					t.Fatal("expected validation error")
+				}
+				if resp := schema.Exec(context.Background(), query, "", nil); len(resp.Errors) == 0 {
+					t.Fatal("expected execution error")
+				}
+			})
+		}
+	}
+
+	if resp := schema.Exec(context.Background(), `{ plain(n: 1) custom(n: -1.5e2) }`, "", nil); len(resp.Errors) != 0 {
+		t.Fatalf("valid literals rejected: %v", resp.Errors)
+	}
+
+	responses, err := schema.Subscribe(context.Background(), `subscription {
+		a: tick(n: 0x10) ... on Subscription { a: tick(n: 0x10) }
+	}`, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp, ok := (<-responses).(*graphql.Response); !ok || len(resp.Errors) == 0 {
+		t.Fatalf("expected subscription error, got %#v", resp)
+	}
+
+	if _, err := graphql.ParseSchema(`scalar NumericLiteralScalar
+		type Query { custom(n: NumericLiteralScalar = 0x10): String! }`, &numericLiteralResolver{}); err == nil {
+		t.Fatal("expected invalid schema default to be rejected")
+	}
 }
 
 var starwarsSchema = graphql.MustParseSchema(starwars.Schema, &starwars.Resolver{})
@@ -426,6 +491,52 @@ func TestRootOperations_invalidSchema(t *testing.T) {
 				t.Logf("got:  %v", err)
 				t.Logf("want: %s", tt.Want.Error)
 				t.Fail()
+			}
+		})
+	}
+}
+
+func TestDuplicateEnumValues(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		sdl       string
+		wantError string
+	}{
+		{
+			name:      "duplicate in enum definition",
+			sdl:       `enum SomeEnum { FOO BAR FOO }`,
+			wantError: `enum value "FOO" already declared in "SomeEnum"`,
+		},
+		{
+			name:      "duplicate in enum extension",
+			sdl:       `enum SomeEnum { FOO } extend enum SomeEnum { BAR BAR }`,
+			wantError: `enum value "BAR" already declared in "SomeEnum"`,
+		},
+		{
+			name:      "extension repeats original value",
+			sdl:       `enum SomeEnum { FOO } extend enum SomeEnum { FOO }`,
+			wantError: `enum value "FOO" already declared in "SomeEnum"`,
+		},
+		{
+			name:      "extensions repeat a value",
+			sdl:       `enum SomeEnum { FOO } extend enum SomeEnum { BAR } extend enum SomeEnum { BAR }`,
+			wantError: `enum value "BAR" already declared in "SomeEnum"`,
+		},
+		{
+			name: "same value in different enums",
+			sdl:  `enum SomeEnum { FOO } enum OtherEnum { FOO } extend enum OtherEnum { BAR } extend enum SomeEnum { BAR }`,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := graphql.ParseSchema(`type Query { e: SomeEnum } `+tt.sdl, nil)
+			if tt.wantError == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantError) {
+				t.Fatalf("got error %v, want error containing %q", err, tt.wantError)
 			}
 		})
 	}
@@ -1359,6 +1470,67 @@ func TestVariables(t *testing.T) {
 	})
 }
 
+func TestNonNullVariableWithDefault(t *testing.T) {
+	schema := graphql.MustParseSchema(`
+		type Query {
+			echo(value: String): String
+		}
+	`, &echoResolver{})
+	query := `query Echo($value: String! = "default") { echo(value: $value) }`
+
+	gqltesting.RunTests(t, []*gqltesting.Test{{
+		Schema:         schema,
+		Query:          query,
+		ExpectedResult: `{"echo":"default"}`,
+	}, {
+		Schema:    schema,
+		Query:     query,
+		Variables: map[string]any{"value": nil},
+		ExpectedErrors: []*gqlerrors.QueryError{{
+			Message:   "Variable \"value\" has invalid value null.\nExpected type \"String!\", found null.",
+			Locations: []gqlerrors.Location{{Line: 1, Column: 12}},
+			Rule:      "VariablesOfCorrectType",
+		}},
+	}, {
+		Schema: schema,
+		Query:  `query Echo($value: String!) { echo(value: $value) }`,
+		ExpectedErrors: []*gqlerrors.QueryError{{
+			Message:   "Variable \"value\" has invalid value null.\nExpected type \"String!\", found null.",
+			Locations: []gqlerrors.Location{{Line: 1, Column: 12}},
+			Rule:      "VariablesOfCorrectType",
+		}},
+	}})
+}
+
+type nonNullArgErrorResolver struct{}
+
+func (r *nonNullArgErrorResolver) MyField(args struct{ Foo string }) string {
+	return args.Foo
+}
+
+func TestNonNullArgCoercedNullErrorMessage(t *testing.T) {
+	gqltesting.RunTest(t, &gqltesting.Test{
+		Schema: graphql.MustParseSchema(`
+			schema {
+				query: Query
+			}
+			type Query {
+				myField(foo: String!): String!
+			}
+		`, &nonNullArgErrorResolver{}),
+		Query: `
+			query ($v: String = "hello") {
+				myField(foo: $v)
+			}
+		`,
+		Variables:      map[string]any{"v": nil},
+		ExpectedResult: `{}`,
+		ExpectedErrors: []*gqlerrors.QueryError{{
+			Message: `"foo" of type "String!": got null for non-null`,
+		}},
+	})
+}
+
 func TestSkipDirective(t *testing.T) {
 	gqltesting.RunTests(t, []*gqltesting.Test{
 		{
@@ -1812,7 +1984,10 @@ func TestEnums(t *testing.T) {
 			ExpectedErrors: []*gqlerrors.QueryError{
 				{
 					Message: "Invalid value STAR_TREK.\nExpected type Episode, found STAR_TREK.",
-					Path:    []any{"hero", "appearsIn", 0},
+					Locations: []gqlerrors.Location{
+						{Line: 5, Column: 7},
+					},
+					Path: []any{"hero", "appearsIn", 0},
 				},
 			},
 		},
@@ -2420,7 +2595,7 @@ func TestIntrospection(t *testing.T) {
 					"b": {
 						"name": "Character",
 						"kind": "INTERFACE",
-						"interfaces": null,
+						"interfaces": [],
 						"possibleTypes": [
 							{
 								"name": "Human"
@@ -3367,7 +3542,7 @@ func TestInputArguments_failSchemaParsing(t *testing.T) {
 					}
 				`,
 			},
-			Want: want{Error: "field \"Input\": type of kind OBJECT can not be used as input\n\tused by (*graphql_test.inputArgumentsHello).Hello"},
+			Want: want{Error: "graphql: input value \"input\": type \"HelloInput\" is not an input type"},
 		},
 		"Missing Args Wrapper for scalar input": {
 			Args: args{
@@ -3888,6 +4063,112 @@ func TestErrorPropagation(t *testing.T) {
 			},
 		},
 	})
+}
+
+// largeText is above the size from which the executor keeps values out of line,
+// and contains every kind of character that encoding/json escapes.
+var largeText = strings.Repeat("<a href=\"x\">&amp;</a>\t\\\b\f\r\n\x00\x7f\u2028\u2029 日本 \xff\xe2\x80 ", 4<<10)
+
+type largeJSON json.RawMessage
+
+func (largeJSON) ImplementsGraphQLType(name string) bool { return name == "JSON" }
+
+func (*largeJSON) UnmarshalGraphQL(input any) error { return errors.New("unsupported") }
+
+func (j largeJSON) MarshalJSON() ([]byte, error) { return j, nil }
+
+type largeScalarsResolver struct{ fail bool }
+
+func (r *largeScalarsResolver) Node(ctx context.Context) *largeScalarsResolver { return r }
+func (r *largeScalarsResolver) Nodes() *[]*largeScalarsResolver {
+	return &[]*largeScalarsResolver{{}, {fail: true}}
+}
+func (r *largeScalarsResolver) Text(ctx context.Context) string { return largeText }
+func (r *largeScalarsResolver) JSON() largeJSON {
+	b, err := json.MarshalIndent(map[string]string{"text": largeText}, "", "  ")
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+func (r *largeScalarsResolver) Failing() (string, error) {
+	if r.fail {
+		return "", errExample
+	}
+	return largeText, nil
+}
+
+func TestLargeScalars(t *testing.T) {
+	t.Parallel()
+
+	const schemaString = `
+		scalar JSON
+		type Query {
+			node: Node!
+			nodes: [Node!]
+		}
+		type Node {
+			node: Node!
+			text: String!
+			json: JSON!
+			failing: String!
+		}
+	`
+	schemas := map[string]*graphql.Schema{
+		"pooled":   graphql.MustParseSchema(schemaString, &largeScalarsResolver{}),
+		"unpooled": graphql.MustParseSchema(schemaString, &largeScalarsResolver{}, graphql.DisableMemoryPooling()),
+		// Pools even the buffers that large values were written to.
+		"pooled large buffers": graphql.MustParseSchema(schemaString, &largeScalarsResolver{}, graphql.MaxPooledBufferCap(1<<30)),
+	}
+
+	text, err := json.Marshal(largeText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsonValue, err := json.Marshal((&largeScalarsResolver{}).JSON())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tt := range []struct {
+		query   string
+		data    string
+		errPath []any
+	}{
+		{
+			query: `{ node { node { text json t: text } } }`,
+			data:  fmt.Sprintf(`{"node":{"node":{"text":%s,"json":%s,"t":%s}}}`, text, jsonValue, text),
+		},
+		{
+			// The first node resolves to large values before the second one
+			// resolves to null and nulls the whole list.
+			query:   `{ node { text } nodes { text json failing } }`,
+			data:    fmt.Sprintf(`{"node":{"text":%s},"nodes":null}`, text),
+			errPath: []any{"nodes", 1, "failing"},
+		},
+	} {
+		for name, schema := range schemas {
+			// Execute concurrently, so that pooled buffers get reused while
+			// other responses are still being assembled.
+			var wg sync.WaitGroup
+			for range 8 {
+				wg.Go(func() {
+					for range 4 {
+						// Compare the raw bytes, as gqltesting normalizes the escaping.
+						res := schema.Exec(context.Background(), tt.query, "", nil)
+						if string(res.Data) != tt.data {
+							t.Errorf("%s: %s: got data that differs from json.Marshal", name, tt.query)
+						}
+						if tt.errPath == nil && len(res.Errors) != 0 || tt.errPath != nil && (len(res.Errors) != 1 || fmt.Sprint(res.Errors[0].Path) != fmt.Sprint(tt.errPath)) {
+							t.Errorf("%s: %s: got errors %v, want path %v", name, tt.query, res.Errors, tt.errPath)
+						}
+					}
+				})
+			}
+			wg.Wait()
+		}
+	}
 }
 
 type assertionResolver struct{}
@@ -4718,11 +4999,237 @@ func TestQueryVariablesValidation(t *testing.T) {
 			}`,
 		Variables: map[string]any{"filter": map[string]any{}},
 		ExpectedErrors: []*gqlerrors.QueryError{{
-			Message:   "Variable \"required\" has invalid value null.\nExpected type \"String!\", found null.",
-			Locations: []gqlerrors.Location{{Line: 3, Column: 5}},
+			Message:   "Variable \"filter\" has invalid value null at \"filter.required\".\nExpected type \"String!\", found null.",
+			Locations: []gqlerrors.Location{{Line: 2, Column: 12}},
+			Rule:      "VariablesOfCorrectType",
+		}},
+	}, {
+		// An entry not defined by the input object type must raise an error. The
+		// literal path already rejects this (see validateValueType); values arriving
+		// through a variable must be held to the same rule, otherwise the undefined
+		// entry is silently discarded and the request succeeds.
+		Schema: graphql.MustParseSchema(`
+			input SearchFilter {
+				required: String!
+				optional: String
+			}
+
+			type SearchResults {
+				match: String
+			}
+
+			type Query {
+				search(filter: SearchFilter!): [SearchResults!]!
+			}`, &queryVarResolver{}, graphql.UseFieldResolvers()),
+		Query: `
+			query q($filter: SearchFilter!) {
+				search(filter: $filter) {
+					match
+				}
+			}`,
+		Variables: map[string]any{"filter": map[string]any{"required": "a", "undefined": "b"}},
+		ExpectedErrors: []*gqlerrors.QueryError{{
+			Message:   "Variable \"filter\" has invalid value.\nField \"undefined\" is not defined by type \"SearchFilter\".",
+			Locations: []gqlerrors.Location{{Line: 2, Column: 12}},
+			Rule:      "VariablesOfCorrectType",
+		}},
+	}, {
+		// A near-miss name should suggest what the caller probably meant, matching
+		// the suggestion the literal path already produces.
+		Schema: graphql.MustParseSchema(`
+			input SearchFilter {
+				required: String!
+				optional: String
+			}
+
+			type SearchResults {
+				match: String
+			}
+
+			type Query {
+				search(filter: SearchFilter!): [SearchResults!]!
+			}`, &queryVarResolver{}, graphql.UseFieldResolvers()),
+		Query: `
+			query q($filter: SearchFilter!) {
+				search(filter: $filter) {
+					match
+				}
+			}`,
+		Variables: map[string]any{"filter": map[string]any{"required": "a", "optionl": "b"}},
+		ExpectedErrors: []*gqlerrors.QueryError{{
+			Message:   "Variable \"filter\" has invalid value.\nField \"optionl\" is not defined by type \"SearchFilter\". Did you mean \"optional\"?",
+			Locations: []gqlerrors.Location{{Line: 2, Column: 12}},
 			Rule:      "VariablesOfCorrectType",
 		}},
 	}})
+}
+
+type nestedQueryVarResolver struct{}
+
+func (*nestedQueryVarResolver) Echo(args NestedQueryVarInput) string {
+	return ""
+}
+
+type NestedQueryVarInput struct {
+	Input struct {
+		Items []struct {
+			Required string
+		}
+	}
+}
+
+func TestNestedListVariableValidationErrorPath(t *testing.T) {
+	schema := graphql.MustParseSchema(`
+		input NestedQueryVarItem {
+			required: String!
+		}
+
+		input NestedQueryVarInput {
+			items: [NestedQueryVarItem!]!
+		}
+
+		type Query {
+			echo(input: NestedQueryVarInput!): String!
+		}
+	`, &nestedQueryVarResolver{})
+	result := schema.Exec(context.Background(),
+		`query q($input: NestedQueryVarInput!) { echo(input: $input) }`,
+		"",
+		map[string]any{
+			"input": map[string]any{
+				"items": []any{
+					map[string]any{"required": "ok"},
+					map[string]any{"required": nil},
+				},
+			},
+		},
+	)
+
+	if len(result.Errors) != 1 {
+		t.Fatalf("expected one validation error, got %v", result.Errors)
+	}
+	want := "Variable \"input\" has invalid value null at \"input.items[1].required\".\nExpected type \"String!\", found null."
+	if result.Errors[0].Message != want {
+		t.Errorf("unexpected validation error:\n got: %s\nwant: %s", result.Errors[0].Message, want)
+	}
+}
+
+type variableValidationLimitResolver struct{}
+
+func (*variableValidationLimitResolver) StringList(struct{ Input *[]string }) string { return "" }
+func (*variableValidationLimitResolver) ColorList(struct{ Input *[]string }) string  { return "" }
+
+func TestMaxVariableValidationErrors(t *testing.T) {
+	const maxErrors = 20
+	sdl := `
+		enum Color {
+			RED
+			GREEN
+			BLUE
+		}
+
+		type Query {
+			stringList(input: [String!]): String!
+			colorList(input: [Color!]): String!
+		}
+	`
+	resolver := &variableValidationLimitResolver{}
+	schema := graphql.MustParseSchema(sdl, resolver)
+	nulls := make([]any, 100)
+	invalidColors := make([]any, 100)
+	for i := range invalidColors {
+		invalidColors[i] = "INVALID"
+	}
+
+	tests := []struct {
+		name      string
+		query     string
+		variables map[string]any
+		validate  bool
+	}{
+		{
+			name:      "null list elements in Exec",
+			query:     `query ($input: [String!]) { stringList(input: $input) }`,
+			variables: map[string]any{"input": nulls},
+		},
+		{
+			name:      "invalid enum list elements in ValidateWithVariables",
+			query:     `query ($input: [Color!]) { colorList(input: $input) }`,
+			variables: map[string]any{"input": invalidColors},
+			validate:  true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var errs []*gqlerrors.QueryError
+			if tt.validate {
+				errs = schema.ValidateWithVariables(tt.query, tt.variables)
+			} else {
+				errs = schema.Exec(context.Background(), tt.query, "", tt.variables).Errors
+			}
+			if len(errs) != maxErrors+1 {
+				t.Fatalf("expected %d validation errors including the limit error, got %d", maxErrors+1, len(errs))
+			}
+			if errs[maxErrors].Rule != "MaxVariableValidationErrors" {
+				t.Errorf("expected final error rule MaxVariableValidationErrors, got %q", errs[maxErrors].Rule)
+			}
+			if errs[maxErrors].Message != "Too many validation errors, error limit reached. Validation aborted." {
+				t.Errorf("unexpected limit error message: %q", errs[maxErrors].Message)
+			}
+		})
+	}
+
+	for _, count := range []int{maxErrors - 1, maxErrors} {
+		errs := schema.ValidateWithVariables(tests[0].query, map[string]any{"input": nulls[:count]})
+		if len(errs) != count {
+			t.Errorf("expected %d errors for %d invalid values, got %d", count, count, len(errs))
+		}
+	}
+
+	clone := schema.MustClone(resolver)
+	if errs := clone.ValidateWithVariables(tests[0].query, tests[0].variables); len(errs) != maxErrors+1 {
+		t.Errorf("expected clone to enforce the limit of %d, got %d errors", maxErrors, len(errs))
+	}
+}
+
+type inputFieldDefaultResolver struct{}
+
+func (r *inputFieldDefaultResolver) Items(args struct{ Page struct{ Limit int32 } }) int32 {
+	return args.Page.Limit
+}
+
+func TestInputFieldDefaultInVariable(t *testing.T) {
+	schema := graphql.MustParseSchema(`
+		input Page {
+			limit: Int! = 10
+		}
+
+		type Query {
+			items(page: Page!): Int!
+		}`, &inputFieldDefaultResolver{})
+	query := `query q($page: Page!) { items(page: $page) }`
+
+	gqltesting.RunTests(t, []*gqltesting.Test{{
+		Schema:         schema,
+		Query:          `{ items(page: {}) }`,
+		ExpectedResult: `{"items": 10}`,
+	}, {
+		Schema:         schema,
+		Query:          query,
+		Variables:      map[string]any{"page": map[string]any{}},
+		ExpectedResult: `{"items": 10}`,
+	}, {
+		Schema:         schema,
+		Query:          query,
+		Variables:      map[string]any{"page": map[string]any{"limit": 3}},
+		ExpectedResult: `{"items": 3}`,
+	}})
+
+	// An explicit null is not an omitted field, so the default does not apply.
+	res := schema.Exec(context.Background(), query, "", map[string]any{"page": map[string]any{"limit": nil}})
+	if len(res.Errors) != 1 || res.Errors[0].Rule != "VariablesOfCorrectType" {
+		t.Fatalf("want one VariablesOfCorrectType error for an explicit null, got %v", res.Errors)
+	}
 }
 
 type (
@@ -4809,6 +5316,14 @@ func TestCircularFragmentMaxDepth(t *testing.T) {
 
 func TestMaxQueryLength(t *testing.T) {
 	withMaxQueryLen := graphql.MustParseSchema(starwars.Schema, &starwars.Resolver{}, graphql.MaxQueryLength(75))
+	oversizedQuery := `
+				query HeroForEpisode {
+					hero(episode: WRATH_OF_KHAN) {
+						name
+					}
+				}
+			`
+	const expectedMessage = `query length 91 exceeds the maximum allowed query length of 75 bytes`
 	gqltesting.RunTests(t, []*gqltesting.Test{
 		{
 			Schema: withMaxQueryLen,
@@ -4824,18 +5339,26 @@ func TestMaxQueryLength(t *testing.T) {
 		},
 		{
 			Schema: withMaxQueryLen,
-			Query: `
-				query HeroForEpisode {
-					hero(episode: WRATH_OF_KHAN) {
-						name
-					}
-				}
-			`,
+			Query:  oversizedQuery,
 			ExpectedErrors: []*gqlerrors.QueryError{{
-				Message: `query length 91 exceeds the maximum allowed query length of 75 bytes`,
+				Message: expectedMessage,
 			}},
 		},
 	})
+
+	for name, validate := range map[string]func(string) []*gqlerrors.QueryError{
+		"Validate": withMaxQueryLen.Validate,
+		"ValidateWithVariables": func(query string) []*gqlerrors.QueryError {
+			return withMaxQueryLen.ValidateWithVariables(query, nil)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			errs := validate(oversizedQuery)
+			if len(errs) != 1 || errs[0].Message != expectedMessage {
+				t.Fatalf("expected max query length error %q, got %#v", expectedMessage, errs)
+			}
+		})
+	}
 }
 
 type (
@@ -6251,6 +6774,97 @@ func TestOneOfInputValidation(t *testing.T) {
 				}
 			`,
 		},
+		{
+			// The whole input object is supplied through a variable (as opposed to
+			// the previous cases, where only a single field's value came from a
+			// variable). This exercises validateValue's *ast.InputObject case
+			// rather than validateValueType's, and must be rejected just like the
+			// literal `{}` case above.
+			Schema: schema,
+			Query: `
+				query($input: SearchInput!) {
+					searchUser(input: $input) {
+						id
+					}
+				}
+			`,
+			Variables: map[string]any{
+				"input": map[string]any{},
+			},
+			ExpectedErrors: []*gqlerrors.QueryError{
+				{
+					Message: "Variable \"input\" has invalid value.\nOneOf Input Object \"SearchInput\" must specify exactly one key.",
+					Rule:    "VariablesOfCorrectType",
+					Locations: []gqlerrors.Location{
+						{Line: 2, Column: 11},
+					},
+				},
+			},
+		},
+		{
+			Schema: schema,
+			Query: `
+				query($input: SearchInput!) {
+					searchUser(input: $input) {
+						id
+					}
+				}
+			`,
+			Variables: map[string]any{
+				"input": map[string]any{"id": "123", "email": "test@example.com"},
+			},
+			ExpectedErrors: []*gqlerrors.QueryError{
+				{
+					Message: "Variable \"input\" has invalid value.\nOneOf Input Object \"SearchInput\" must specify exactly one key.",
+					Rule:    "VariablesOfCorrectType",
+					Locations: []gqlerrors.Location{
+						{Line: 2, Column: 11},
+					},
+				},
+			},
+		},
+		{
+			Schema: schema,
+			Query: `
+				query($input: SearchInput!) {
+					searchUser(input: $input) {
+						id
+					}
+				}
+			`,
+			Variables: map[string]any{
+				"input": map[string]any{"id": nil},
+			},
+			ExpectedErrors: []*gqlerrors.QueryError{
+				{
+					Message: "Variable \"input\" has invalid value.\nField \"SearchInput.id\" must be non-null.",
+					Rule:    "VariablesOfCorrectType",
+					Locations: []gqlerrors.Location{
+						{Line: 2, Column: 11},
+					},
+				},
+			},
+		},
+		{
+			Schema: schema,
+			Query: `
+				query($input: SearchInput!) {
+					searchUser(input: $input) {
+						id
+					}
+				}
+			`,
+			Variables: map[string]any{
+				"input": map[string]any{"id": "456"},
+			},
+			ExpectedResult: `
+				{
+					"searchUser": {
+						"id": "456"
+					}
+				}
+			`,
+		},
 	})
 }
 
@@ -6474,4 +7088,1242 @@ func TestIssue763InterfaceMethodIndexInListUnion(t *testing.T) {
 		Query:          `{ search { ... on NodeImpl { label(query: "x") } } }`,
 		ExpectedResult: `{"search":[{"label":"label:x"}]}`,
 	})
+}
+
+type issue772ErrorRecordingTracer struct {
+	mu       sync.Mutex
+	fieldErr map[string]*gqlerrors.QueryError
+}
+
+func (t *issue772ErrorRecordingTracer) TraceQuery(ctx context.Context, queryString string, operationName string, variables map[string]any, varTypes map[string]*introspection.Type) (context.Context, func([]*gqlerrors.QueryError)) {
+	return ctx, func([]*gqlerrors.QueryError) {}
+}
+
+func (t *issue772ErrorRecordingTracer) TraceField(ctx context.Context, label, typeName, fieldName string, trivial bool, args map[string]any) (context.Context, func(*gqlerrors.QueryError)) {
+	return ctx, func(err *gqlerrors.QueryError) {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if t.fieldErr == nil {
+			t.fieldErr = make(map[string]*gqlerrors.QueryError)
+		}
+		t.fieldErr[typeName+"."+fieldName] = err
+	}
+}
+
+// https://github.com/graph-gophers/graphql-go/issues/772
+func TestIssue778TraceFieldReceivesResolverError(t *testing.T) {
+	t.Parallel()
+
+	rt := &issue772ErrorRecordingTracer{}
+	schema := graphql.MustParseSchema(`
+		schema {
+			query: Query
+		}
+
+		type Query {
+			FindDroid: Droid!
+			FindHuman: String
+		}
+		type Droid {
+			Name: String!
+		}
+	`, &findDroidOrHumanResolver{}, graphql.Tracer(rt))
+
+	schema.Exec(context.Background(), `{ FindDroid { Name } FindHuman }`, "", nil)
+
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+
+	if err := rt.fieldErr["Query.FindDroid"]; err == nil {
+		t.Error("TraceField finish func for Query.FindDroid was called with a nil error, want the resolver's error")
+	}
+	if err := rt.fieldErr["Query.FindHuman"]; err != nil {
+		t.Errorf("TraceField finish func for Query.FindHuman was called with error %v, want nil", err)
+	}
+}
+
+func fragmentChainQuery(n int) string {
+	var b strings.Builder
+	b.WriteString("fragment f0 on Query { hello }\n")
+	for i := 1; i <= n; i++ {
+		fmt.Fprintf(&b, "fragment f%d on Query { ...f%d ...f%d }\n", i, i-1, i-1)
+	}
+	fmt.Fprintf(&b, "query { ...f%d }", n)
+	return b.String()
+}
+
+func TestFragmentExpansionLimit(t *testing.T) {
+	t.Parallel()
+
+	schema := graphql.MustParseSchema(`
+		schema { query: Query }
+		type Query { hello: String! }
+	`, &helloWorldResolver1{})
+
+	t.Run("small chain succeeds", func(t *testing.T) {
+		resp := schema.Exec(context.Background(), fragmentChainQuery(4), "", nil)
+		if len(resp.Errors) != 0 {
+			t.Fatalf("unexpected errors: %v", resp.Errors)
+		}
+	})
+
+	t.Run("custom limit", func(t *testing.T) {
+		s := graphql.MustParseSchema(`schema { query: Query } type Query { hello: String! }`, &helloWorldResolver1{}, graphql.MaxSelections(10))
+		resp := s.Exec(context.Background(), fragmentChainQuery(4), "", nil)
+		if len(resp.Errors) != 1 || !errors.Is(resp.Errors[0], graphql.ErrTooManySelections) {
+			t.Fatalf("expected a selection limit error, got: %v", resp.Errors)
+		}
+	})
+
+	t.Run("non-positive limit uses the default", func(t *testing.T) {
+		s := graphql.MustParseSchema(`schema { query: Query } type Query { hello: String! }`, &helloWorldResolver1{}, graphql.MaxSelections(-1))
+		resp := s.Exec(context.Background(), fragmentChainQuery(17), "", nil)
+		if len(resp.Errors) != 1 || !errors.Is(resp.Errors[0], graphql.ErrTooManySelections) {
+			t.Fatalf("expected a selection limit error, got: %v", resp.Errors)
+		}
+	})
+
+	t.Run("large limit allows bigger documents", func(t *testing.T) {
+		s := graphql.MustParseSchema(`schema { query: Query } type Query { hello: String! }`, &helloWorldResolver1{}, graphql.MaxSelections(math.MaxInt))
+		resp := s.Exec(context.Background(), fragmentChainQuery(17), "", nil)
+		if len(resp.Errors) != 0 {
+			t.Fatalf("unexpected errors: %v", resp.Errors)
+		}
+	})
+
+	t.Run("exponential chain is rejected", func(t *testing.T) {
+		resp := schema.Exec(context.Background(), fragmentChainQuery(17), "", nil)
+		if len(resp.Errors) != 1 || !errors.Is(resp.Errors[0], graphql.ErrTooManySelections) {
+			t.Fatalf("expected a selection limit error, got: %v", resp.Errors)
+		}
+	})
+}
+
+type siblingDepRoot struct {
+	bDone chan struct{}
+	once  sync.Once
+}
+
+func (r *siblingDepRoot) A(ctx context.Context) *siblingDepChild {
+	return &siblingDepChild{bDone: r.bDone}
+}
+
+func (r *siblingDepRoot) B(ctx context.Context) string {
+	r.once.Do(func() {
+		close(r.bDone)
+	})
+	return "b"
+}
+
+type siblingDepChild struct {
+	bDone chan struct{}
+}
+
+func (c *siblingDepChild) Wait(ctx context.Context) string {
+	select {
+	case <-c.bDone:
+		return "ok"
+	case <-ctx.Done():
+		return "cancelled"
+	}
+}
+
+func TestExecSelectionsSiblingDependency(t *testing.T) {
+	t.Parallel()
+
+	resolver := &siblingDepRoot{
+		bDone: make(chan struct{}),
+	}
+	schema := graphql.MustParseSchema(`
+		schema { query: Query }
+		type Query { a: Child! b: String! }
+		type Child { wait: String! }
+	`, resolver, graphql.MaxParallelism(2))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	done := make(chan *graphql.Response, 1)
+	go func() {
+		done <- schema.Exec(ctx, `query { a { wait } b }`, "", nil)
+	}()
+
+	select {
+	case resp := <-done:
+		if len(resp.Errors) != 0 {
+			t.Fatalf("unexpected errors: %v", resp.Errors)
+		}
+	case <-ctx.Done():
+		t.Fatal("deadlock: sibling resolver b was not scheduled while child resolver a.wait waited")
+	}
+}
+
+type emptyDescResolver struct{}
+
+func (r *emptyDescResolver) SomeField(args struct{ SomeArg *string }) *string {
+	return nil
+}
+
+func TestEmptyDescriptionPreserved(t *testing.T) {
+	sdl := `
+		"""
+		"""
+		type Query {
+			"""
+			"""
+			someField(
+				"""
+				"""
+				someArg: String
+			): String
+		}
+
+		"""
+		"""
+		enum SomeEnum {
+			"""
+			"""
+			SOME_VALUE
+		}
+	`
+	schema := graphql.MustParseSchema(sdl, &emptyDescResolver{}, graphql.UseStringDescriptions())
+
+	gqltesting.RunTests(t, []*gqltesting.Test{
+		{
+			Schema: schema,
+			Query: `{
+				__type(name: "Query") {
+					description
+					fields {
+						name
+						description
+						args {
+							name
+							description
+						}
+					}
+				}
+			}`,
+			ExpectedResult: `{
+				"__type": {
+					"description": "",
+					"fields": [
+						{
+							"name": "someField",
+							"description": "",
+							"args": [
+								{
+									"name": "someArg",
+									"description": ""
+								}
+							]
+						}
+					]
+				}
+			}`,
+		},
+		{
+			Schema: schema,
+			Query: `{
+				__type(name: "SomeEnum") {
+					description
+					enumValues {
+						name
+						description
+					}
+				}
+			}`,
+			ExpectedResult: `{
+				"__type": {
+					"description": "",
+					"enumValues": [
+						{
+							"name": "SOME_VALUE",
+							"description": ""
+						}
+					]
+				}
+			}`,
+		},
+	})
+}
+
+type arrayListResolver struct{}
+
+func (r *arrayListResolver) Items() [3]string {
+	return [3]string{"foo", "bar", "baz"}
+}
+
+func TestArrayAsGraphQLListValue(t *testing.T) {
+	t.Parallel()
+
+	schema, err := graphql.ParseSchema(`
+		schema {
+			query: Query
+		}
+		type Query {
+			items: [String!]!
+		}
+	`, &arrayListResolver{})
+	if err != nil {
+		t.Fatalf("ParseSchema should accept array return type for list field, but got error: %s", err)
+	}
+
+	resp := schema.Exec(context.Background(), `{ items }`, "", nil)
+	if len(resp.Errors) > 0 {
+		t.Fatalf("unexpected query errors: %v", resp.Errors)
+	}
+
+	var got struct {
+		Items []string `json:"items"`
+	}
+	if err := json.Unmarshal(resp.Data, &got); err != nil {
+		t.Fatalf("failed to unmarshal response: %s", err)
+	}
+
+	want := []string{"foo", "bar", "baz"}
+	if len(got.Items) != len(want) {
+		t.Fatalf("got %d items, want %d", len(got.Items), len(want))
+	}
+	for i := range want {
+		if got.Items[i] != want[i] {
+			t.Errorf("items[%d] = %q, want %q", i, got.Items[i], want[i])
+		}
+	}
+}
+
+type invalidEnumValueResolver struct{}
+
+func (r *invalidEnumValueResolver) Color() string {
+	return "YELLOW"
+}
+
+func TestEnumCompletionErrorIncludesLocation(t *testing.T) {
+	schema := graphql.MustParseSchema(`
+		schema {
+			query: Query
+		}
+		type Query {
+			color: Color!
+		}
+		enum Color {
+			RED
+			GREEN
+			BLUE
+		}
+	`, &invalidEnumValueResolver{})
+
+	tests := []struct {
+		name     string
+		query    string
+		location gqlerrors.Location
+	}{
+		{"unaliased", `{ color }`, gqlerrors.Location{Line: 1, Column: 3}},
+		{"aliased", `{ display: color }`, gqlerrors.Location{Line: 1, Column: 3}},
+		{"alias on separate line", "{\n  display:\n    color\n}", gqlerrors.Location{Line: 2, Column: 3}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := schema.Exec(context.Background(), tt.query, "", nil)
+			if len(resp.Errors) != 1 {
+				t.Fatalf("expected one error for the invalid enum value, got %v", resp.Errors)
+			}
+			err := resp.Errors[0]
+			if err.Message != "Invalid value YELLOW.\nExpected type Color, found YELLOW." {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(err.Locations) != 1 || err.Locations[0] != tt.location {
+				t.Errorf("got locations %v, want [%v]", err.Locations, tt.location)
+			}
+		})
+	}
+}
+
+func TestDefaultValueValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		sdl     string
+		wantErr bool
+	}{
+		{
+			name: "null default for non-null field argument",
+			sdl: `
+			type Query {
+				f1(arg1: Int! = null): Int!
+			}
+			`,
+			wantErr: true,
+		},
+		{
+			name: "null in non-null list element for input object field",
+			sdl: `
+			input InputObj {
+				arg1: [String!] = [null]
+			}
+			type Query {
+				f1(input: InputObj): Int
+			}
+			`,
+			wantErr: true,
+		},
+		{
+			name: "invalid enum default value for directive argument",
+			sdl: `
+			enum Language {
+				EN
+				JA
+			}
+			directive @localize(lang: Language = ZH) on FIELD
+			type Query {
+				f1: Int
+			}
+			`,
+			wantErr: true,
+		},
+		{
+			name: "valid default values should not error",
+			sdl: `
+			type Query {
+				f1(arg1: Int = 42): Int
+				f2(arg1: String = "hello"): String
+			}
+			`,
+			wantErr: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := graphql.ParseSchema(tt.sdl, nil)
+			if tt.wantErr && err == nil {
+				t.Fatal("expected an error for invalid default value, but got none")
+			}
+			if !tt.wantErr && err != nil {
+				t.Fatalf("unexpected error: %s", err)
+			}
+		})
+	}
+}
+
+type inputWithTag struct {
+	ItemIdentifier string `graphql:"itemID"`
+}
+
+type inputTagResolver struct{}
+
+func (r *inputTagResolver) SetActive(args struct{ Input inputWithTag }) string {
+	return args.Input.ItemIdentifier
+}
+
+type EmbeddedInputTag struct {
+	Value string `graphql:"promoted"`
+}
+
+type inputTagCases struct {
+	ItemID   string
+	Tagged   string `graphql:"itemID"`
+	Fallback string
+	Default  string `graphql:"defaultName"`
+	EmbeddedInputTag
+}
+
+type inputTagCasesResolver struct{}
+
+func (*inputTagCasesResolver) Check(args struct {
+	Renamed inputTagCases `graphql:"input"`
+},
+) string {
+	return strings.Join([]string{args.Renamed.ItemID, args.Renamed.Tagged, args.Renamed.Fallback, args.Renamed.Default, args.Renamed.Value}, "|")
+}
+
+type duplicateInputTagResolver struct{}
+
+func (*duplicateInputTagResolver) Check(args struct {
+	Input struct {
+		First  string `graphql:"value"`
+		Second string `graphql:"value"`
+	}
+},
+) string {
+	return ""
+}
+
+type pointerEmbeddedInputTagResolver struct{}
+
+func (*pointerEmbeddedInputTagResolver) Check(args struct {
+	Input struct{ *EmbeddedInputTag }
+},
+) string {
+	return ""
+}
+
+func TestGraphqlTagOnInputField(t *testing.T) {
+	t.Parallel()
+
+	const casesSchema = `
+		type Query { check(input: Input!): String! }
+		input Input {
+			itemID: String!
+			fallback: String!
+			defaultName: String = "default"
+			promoted: String!
+		}
+	`
+	tests := []struct {
+		name, sdl, query, result, wantErr string
+		resolver                          any
+		variables                         map[string]any
+	}{
+		{
+			name:     "input field",
+			sdl:      `type Query { setActive(input: Input!): String! } input Input { itemID: String! }`,
+			resolver: &inputTagResolver{},
+			query:    `{ setActive(input: { itemID: "abc123" }) }`,
+			result:   `{"setActive":"abc123"}`,
+		},
+		{
+			name:     "tag precedence and default",
+			sdl:      casesSchema,
+			resolver: &inputTagCasesResolver{},
+			query:    `{ check(input: {itemID: "tagged", fallback: "plain", promoted: "embedded"}) }`,
+			result:   `{"check":"|tagged|plain|default|embedded"}`,
+		},
+		{
+			name:     "variables",
+			sdl:      casesSchema,
+			resolver: &inputTagCasesResolver{},
+			query:    `query($input: Input!) { check(input: $input) }`,
+			variables: map[string]any{"input": map[string]any{
+				"itemID": "variable", "fallback": "plain", "defaultName": "custom", "promoted": "embedded",
+			}},
+			result: `{"check":"|variable|plain|custom|embedded"}`,
+		},
+		{
+			name:     "duplicate tags",
+			sdl:      `type Query { check(input: Input!): String! } input Input { value: String! }`,
+			resolver: &duplicateInputTagResolver{},
+			wantErr:  `multiple fields with graphql tag "value"`,
+		},
+		{
+			name:     "embedded pointer",
+			sdl:      `type Query { check(input: Input!): String! } input Input { promoted: String! }`,
+			resolver: &pointerEmbeddedInputTagResolver{},
+			wantErr:  `is embedded through a pointer`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			schema, err := graphql.ParseSchema(tt.sdl, tt.resolver)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("expected error containing %q, got %v", tt.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected schema error: %v", err)
+			}
+			gqltesting.RunTest(t, &gqltesting.Test{
+				Schema:         schema,
+				Query:          tt.query,
+				Variables:      tt.variables,
+				ExpectedResult: tt.result,
+			})
+		})
+	}
+}
+
+type repeatableTestResolver struct{}
+
+func (r *repeatableTestResolver) Hello() string {
+	return "world"
+}
+
+func TestDirectiveIsRepeatableIntrospection(t *testing.T) {
+	t.Parallel()
+
+	// The __Directive introspection type should expose an isRepeatable field
+	// so that clients can discover whether a directive may be applied multiple
+	// times at the same location.
+
+	sdl := `
+		schema {
+			query: Query
+		}
+
+		directive @myRepeatable repeatable on FIELD
+		directive @myNonRepeatable on FIELD
+
+		type Query {
+			hello: String!
+		}
+	`
+
+	schema := graphql.MustParseSchema(sdl, &repeatableTestResolver{})
+
+	t.Run("__Directive type has isRepeatable field", func(t *testing.T) {
+		gqltesting.RunTest(t, &gqltesting.Test{
+			Schema: schema,
+			Query: `
+				{
+					__type(name: "__Directive") {
+						fields {
+							name
+						}
+					}
+				}
+			`,
+			ExpectedResult: `
+				{
+					"__type": {
+						"fields": [
+							{ "name": "name" },
+							{ "name": "description" },
+							{ "name": "isRepeatable" },
+							{ "name": "locations" },
+							{ "name": "args" }
+						]
+					}
+				}
+			`,
+		})
+	})
+
+	t.Run("directives report isRepeatable via introspection", func(t *testing.T) {
+		gqltesting.RunTest(t, &gqltesting.Test{
+			Schema: schema,
+			Query: `
+				{
+					__schema {
+						directives {
+							name
+							isRepeatable
+						}
+					}
+				}
+			`,
+			ExpectedResult: `
+				{
+					"__schema": {
+						"directives": [
+							{ "name": "deprecated", "isRepeatable": false },
+							{ "name": "include", "isRepeatable": false },
+							{ "name": "myNonRepeatable", "isRepeatable": false },
+							{ "name": "myRepeatable", "isRepeatable": true },
+							{ "name": "oneOf", "isRepeatable": false },
+							{ "name": "skip", "isRepeatable": false },
+							{ "name": "specifiedBy", "isRepeatable": false }
+						]
+					}
+				}
+			`,
+		})
+	})
+}
+
+func TestRootOperations_mustBeDifferentTypes(t *testing.T) {
+	type args struct {
+		Schema string
+	}
+	type want struct {
+		Error string
+	}
+	tests := map[string]struct {
+		Args args
+		Want want
+	}{
+		"Same type for query and subscription": {
+			Args: args{
+				Schema: `
+					type SomeObject {
+						field: String
+					}
+
+					type UniqueObject {
+						field: String
+					}
+
+					schema {
+						query: SomeObject
+						mutation: UniqueObject
+						subscription: SomeObject
+					}
+				`,
+			},
+			Want: want{Error: `root operation types query and subscription must be different, both are set to "SomeObject"`},
+		},
+		"Same type for all root types": {
+			Args: args{
+				Schema: `
+					type SomeObject {
+						field: String
+					}
+
+					schema {
+						query: SomeObject
+						mutation: SomeObject
+						subscription: SomeObject
+					}
+				`,
+			},
+			Want: want{Error: `query, mutation, and subscription root types must all be different types if provided, all are set to "SomeObject"`},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := graphql.ParseSchema(tt.Args.Schema, nil)
+			if err == nil {
+				t.Fatalf("expected error %q but got none; schema with reused root types should be rejected", tt.Want.Error)
+			}
+			if err.Error() != tt.Want.Error {
+				t.Fatalf("got:  %v, want: %s", err.Error(), tt.Want.Error)
+			}
+		})
+	}
+}
+
+type scalarVariableResolver struct {
+	calls atomic.Int32
+}
+
+func (r *scalarVariableResolver) Side() string {
+	r.calls.Add(1)
+	return "side"
+}
+
+func (r *scalarVariableResolver) Int(args struct{ Value *int32 }) *int32 {
+	r.calls.Add(1)
+	return args.Value
+}
+
+func (r *scalarVariableResolver) NullInt(args struct{ Value graphql.NullInt }) *int32 {
+	r.calls.Add(1)
+	return args.Value.Value
+}
+
+func (r *scalarVariableResolver) Float(args struct{ Value *float64 }) *float64 {
+	r.calls.Add(1)
+	return args.Value
+}
+
+func (r *scalarVariableResolver) String(args struct{ Value *string }) *string {
+	r.calls.Add(1)
+	return args.Value
+}
+
+func (r *scalarVariableResolver) Boolean(args struct{ Value *bool }) *bool {
+	r.calls.Add(1)
+	return args.Value
+}
+
+func (r *scalarVariableResolver) ID(args struct{ Value *graphql.ID }) *graphql.ID {
+	r.calls.Add(1)
+	return args.Value
+}
+
+func (r *scalarVariableResolver) List(args struct{ Value []int32 }) []int32 {
+	r.calls.Add(1)
+	return args.Value
+}
+
+func (r *scalarVariableResolver) Object(args struct{ Value struct{ Values []int32 } }) []int32 {
+	r.calls.Add(1)
+	return args.Value.Values
+}
+
+func TestVariableCoercion_BuiltInScalars(t *testing.T) {
+	r := &scalarVariableResolver{}
+	q := `
+	type Query {
+		side: String!
+		int(value: Int): Int
+		nullInt(value: Int): Int
+		float(value: Float): Float
+		string(value: String): String
+		boolean(value: Boolean): Boolean
+		id(value: ID): ID
+		list(value: [Int!]!): [Int!]!
+		object(value: Input!): [Int!]!
+	}
+	input Input { values: [Int!]! }
+	`
+	schema := graphql.MustParseSchema(q, r)
+	const (
+		intQuery     = `query($v: Int) { side int(value: $v) }`
+		nullIntQuery = `query($v: Int) { side nullInt(value: $v) }`
+		floatQuery   = `query($v: Float) { side float(value: $v) }`
+		stringQuery  = `query($v: String) { side string(value: $v) }`
+		booleanQuery = `query($v: Boolean) { side boolean(value: $v) }`
+		idQuery      = `query($v: ID) { side id(value: $v) }`
+		listQuery    = `query($v: [Int!]!) { side list(value: $v) }`
+		objectQuery  = `query($v: Input!) { side object(value: $v) }`
+	)
+	variableError := func(message string) []*gqlerrors.QueryError {
+		return []*gqlerrors.QueryError{{
+			Message:   message,
+			Locations: []gqlerrors.Location{{Line: 1, Column: 7}},
+			Rule:      "VariablesOfCorrectType",
+		}}
+	}
+
+	t.Run("invalid", func(t *testing.T) {
+		r.calls.Store(0)
+		gqltesting.RunTests(t, []*gqltesting.Test{
+			{
+				Schema: schema, Query: intQuery, Variables: map[string]any{"v": "1"},
+				ExpectedErrors: variableError("Variable \"v\" has invalid value.\nExpected type \"Int\", found string."),
+			},
+			{
+				Schema: schema, Query: intQuery, Variables: map[string]any{"v": 1.5},
+				ExpectedErrors: variableError("Variable \"v\" has invalid value.\nExpected type \"Int\", found float64."),
+			},
+			{
+				Schema: schema, Query: intQuery, Variables: map[string]any{"v": int64(math.MaxInt32) + 1},
+				ExpectedErrors: variableError("Variable \"v\" has invalid value.\nExpected type \"Int\", found int64."),
+			},
+			{
+				Schema: schema, Query: intQuery, Variables: map[string]any{"v": math.NaN()},
+				ExpectedErrors: variableError("Variable \"v\" has invalid value.\nExpected type \"Int\", found float64."),
+			},
+			{
+				Schema: schema, Query: floatQuery, Variables: map[string]any{"v": "1"},
+				ExpectedErrors: variableError("Variable \"v\" has invalid value.\nExpected type \"Float\", found string."),
+			},
+			{
+				Schema: schema, Query: floatQuery, Variables: map[string]any{"v": math.Inf(-1)},
+				ExpectedErrors: variableError("Variable \"v\" has invalid value.\nExpected type \"Float\", found float64."),
+			},
+			{
+				Schema: schema, Query: floatQuery, Variables: map[string]any{"v": math.NaN()},
+				ExpectedErrors: variableError("Variable \"v\" has invalid value.\nExpected type \"Float\", found float64."),
+			},
+			{
+				Schema: schema, Query: stringQuery, Variables: map[string]any{"v": 65},
+				ExpectedErrors: variableError("Variable \"v\" has invalid value.\nExpected type \"String\", found int."),
+			},
+			{
+				Schema: schema, Query: booleanQuery, Variables: map[string]any{"v": "true"},
+				ExpectedErrors: variableError("Variable \"v\" has invalid value.\nExpected type \"Boolean\", found string."),
+			},
+			{
+				Schema: schema, Query: idQuery, Variables: map[string]any{"v": true},
+				ExpectedErrors: variableError("Variable \"v\" has invalid value.\nExpected type \"ID\", found bool."),
+			},
+			{
+				Schema: schema, Query: idQuery, Variables: map[string]any{"v": 1.5},
+				ExpectedErrors: variableError("Variable \"v\" has invalid value.\nExpected type \"ID\", found float64."),
+			},
+			{
+				Schema: schema, Query: idQuery, Variables: map[string]any{"v": math.Inf(1)},
+				ExpectedErrors: variableError("Variable \"v\" has invalid value.\nExpected type \"ID\", found float64."),
+			},
+			{
+				Schema: schema, Query: listQuery, Variables: map[string]any{"v": []any{1, "bad"}},
+				ExpectedErrors: variableError("Variable \"v\" has invalid value at \"v[1]\".\nExpected type \"Int\", found string."),
+			},
+			{
+				Schema: schema, Query: listQuery, Variables: map[string]any{"v": []any{nil}},
+				ExpectedErrors: variableError("Variable \"v\" has invalid value null at \"v[0]\".\nExpected type \"Int!\", found null."),
+			},
+			{
+				Schema: schema, Query: listQuery, Variables: map[string]any{"v": "bad"},
+				ExpectedErrors: variableError("Variable \"v\" has invalid value.\nExpected type \"Int\", found string."),
+			},
+			{
+				Schema: schema, Query: objectQuery, Variables: map[string]any{"v": map[string]any{"values": []any{1, "bad"}}},
+				ExpectedErrors: variableError("Variable \"v\" has invalid value at \"v.values[1]\".\nExpected type \"Int\", found string."),
+			},
+		})
+		if calls := r.calls.Load(); calls != 0 {
+			t.Fatalf("expected no resolver calls, got %d", calls)
+		}
+	})
+
+	t.Run("valid", func(t *testing.T) {
+		gqltesting.RunTests(t, []*gqltesting.Test{
+			{
+				Schema: schema, Query: intQuery, Variables: map[string]any{"v": int64(math.MinInt32)},
+				ExpectedResult: `{"side":"side","int":-2147483648}`,
+			},
+			{
+				Schema: schema, Query: intQuery, Variables: map[string]any{"v": float64(42)},
+				ExpectedResult: `{"side":"side","int":42}`,
+			},
+			{
+				Schema: schema, Query: nullIntQuery, Variables: map[string]any{"v": 42},
+				ExpectedResult: `{"side":"side","nullInt":42}`,
+			},
+			{
+				Schema: schema, Query: nullIntQuery, Variables: map[string]any{"v": int64(42)},
+				ExpectedResult: `{"side":"side","nullInt":42}`,
+			},
+			{
+				Schema: schema, Query: floatQuery, Variables: map[string]any{"v": 42},
+				ExpectedResult: `{"side":"side","float":42}`,
+			},
+			{
+				Schema: schema, Query: floatQuery, Variables: map[string]any{"v": 1.5},
+				ExpectedResult: `{"side":"side","float":1.5}`,
+			},
+			{
+				Schema: schema, Query: stringQuery, Variables: map[string]any{"v": "hello"},
+				ExpectedResult: `{"side":"side","string":"hello"}`,
+			},
+			{
+				Schema: schema, Query: booleanQuery, Variables: map[string]any{"v": true},
+				ExpectedResult: `{"side":"side","boolean":true}`,
+			},
+			{
+				Schema: schema, Query: idQuery, Variables: map[string]any{"v": "abc"},
+				ExpectedResult: `{"side":"side","id":"abc"}`,
+			},
+			{
+				Schema: schema, Query: idQuery, Variables: map[string]any{"v": float64(42)},
+				ExpectedResult: `{"side":"side","id":"42"}`,
+			},
+			{
+				Schema: schema, Query: idQuery, Variables: map[string]any{"v": int64(2147483648)},
+				ExpectedResult: `{"side":"side","id":"2147483648"}`,
+			},
+			{
+				Schema: schema, Query: intQuery, Variables: map[string]any{"v": nil},
+				ExpectedResult: `{"side":"side","int":null}`,
+			},
+			{
+				Schema: schema, Query: nullIntQuery, Variables: map[string]any{"v": nil},
+				ExpectedResult: `{"side":"side","nullInt":null}`,
+			},
+			{
+				Schema: schema, Query: listQuery, Variables: map[string]any{"v": []any{float64(1), int32(2)}},
+				ExpectedResult: `{"side":"side","list":[1,2]}`,
+			},
+			{
+				Schema: schema, Query: listQuery, Variables: map[string]any{"v": float64(42)},
+				ExpectedResult: `{"side":"side","list":[42]}`,
+			},
+			{
+				Schema: schema, Query: objectQuery, Variables: map[string]any{"v": map[string]any{"values": float64(42)}},
+				ExpectedResult: `{"side":"side","object":[42]}`,
+			},
+		})
+	})
+}
+
+func TestVariableCoercion_SelectedOperation(t *testing.T) {
+	r := &scalarVariableResolver{}
+	sdl := `type Query { int(value: Int): Int, string(value: String): String }`
+	schema := graphql.MustParseSchema(sdl, r)
+	query := `query Number($v: Int) { int(value: $v) }
+		query Text($v: String) { string(value: $v) }`
+
+	gqltesting.RunTests(t, []*gqltesting.Test{
+		{
+			Schema: schema, Query: query, OperationName: "Number",
+			Variables: map[string]any{"v": 42}, ExpectedResult: `{"int":42}`,
+		},
+		{
+			Schema: schema, Query: query, OperationName: "Text",
+			Variables: map[string]any{"v": "ok"}, ExpectedResult: `{"string":"ok"}`,
+		},
+		{
+			Schema: schema, Query: query, OperationName: "Number",
+			Variables: map[string]any{"v": "bad"},
+			ExpectedErrors: []*gqlerrors.QueryError{{
+				Message:   "Variable \"v\" has invalid value.\nExpected type \"Int\", found string.",
+				Locations: []gqlerrors.Location{{Line: 1, Column: 14}},
+				Rule:      "VariablesOfCorrectType",
+			}},
+		},
+	})
+	if calls := r.calls.Load(); calls != 2 {
+		t.Fatalf("expected two resolver calls for valid operations, got %d", calls)
+	}
+}
+
+func TestVariableCoercion_ScalarErrorLimit(t *testing.T) {
+	r := &scalarVariableResolver{}
+	schema := graphql.MustParseSchema(`type Query { list(value: [Int!]!): [Int!]! }`, r)
+	values := make([]any, 21)
+	for i := range values {
+		values[i] = "invalid"
+	}
+	expectedErrors := make([]*gqlerrors.QueryError, 0, 21)
+	for i := range 20 {
+		expectedErrors = append(expectedErrors, &gqlerrors.QueryError{
+			Message:   fmt.Sprintf("Variable \"v\" has invalid value at \"v[%d]\".\nExpected type \"Int\", found string.", i),
+			Locations: []gqlerrors.Location{{Line: 1, Column: 7}},
+			Rule:      "VariablesOfCorrectType",
+		})
+	}
+	expectedErrors = append(expectedErrors, &gqlerrors.QueryError{
+		Message:   "Too many validation errors, error limit reached. Validation aborted.",
+		Locations: []gqlerrors.Location{{Line: 1, Column: 7}},
+		Rule:      "MaxVariableValidationErrors",
+	})
+	gqltesting.RunTest(t, &gqltesting.Test{
+		Schema:         schema,
+		Query:          `query($v: [Int!]!) { list(value: $v) }`,
+		Variables:      map[string]any{"v": values},
+		ExpectedErrors: expectedErrors,
+	})
+	if calls := r.calls.Load(); calls != 0 {
+		t.Fatalf("expected no resolver calls, got %d", calls)
+	}
+}
+
+type interfaceInheritanceIntrospectionObj struct {
+	A string
+	B string
+}
+
+type interfaceInheritanceIntrospectionResolver struct{}
+
+func (r *interfaceInheritanceIntrospectionResolver) Obj() *interfaceInheritanceIntrospectionObj {
+	return &interfaceInheritanceIntrospectionObj{A: "hello", B: "world"}
+}
+
+func TestInterfaceInheritanceIntrospection(t *testing.T) {
+	schema := graphql.MustParseSchema(`
+		interface InterfaceA {
+			a: String!
+		}
+		interface InterfaceB implements InterfaceA {
+			a: String!
+			b: String!
+		}
+		type Obj implements InterfaceB & InterfaceA {
+			a: String!
+			b: String!
+		}
+		type Query {
+			obj: Obj
+		}
+	`, &interfaceInheritanceIntrospectionResolver{}, graphql.UseFieldResolvers())
+
+	gqltesting.RunTests(t, []*gqltesting.Test{
+		{
+			Schema: schema,
+			Query: `{
+				__type(name: "InterfaceB") {
+					kind
+					interfaces {
+						name
+					}
+				}
+			}`,
+			ExpectedResult: `{
+				"__type": {
+					"kind": "INTERFACE",
+					"interfaces": [{"name": "InterfaceA"}]
+				}
+			}`,
+		},
+		{
+			Schema: schema,
+			Query: `{
+				__type(name: "InterfaceA") {
+					kind
+					interfaces {
+						name
+					}
+				}
+			}`,
+			ExpectedResult: `{
+				"__type": {
+					"kind": "INTERFACE",
+					"interfaces": []
+				}
+			}`,
+		},
+		{
+			Schema: schema,
+			Query: `{
+				__type(name: "Obj") {
+					kind
+					interfaces {
+						name
+					}
+				}
+			}`,
+			ExpectedResult: `{
+				"__type": {
+					"kind": "OBJECT",
+					"interfaces": [{"name": "InterfaceB"}, {"name": "InterfaceA"}]
+				}
+			}`,
+		},
+		{
+			Schema: schema,
+			Query: `{
+				__type(name: "String") {
+					kind
+					interfaces {
+						name
+					}
+				}
+			}`,
+			ExpectedResult: `{
+				"__type": {
+					"kind": "SCALAR",
+					"interfaces": null
+				}
+			}`,
+		},
+	})
+}
+
+func TestToJSON_IncludesSpecifiedByURL(t *testing.T) {
+	t.Parallel()
+
+	schema := graphql.MustParseSchema(`
+		schema {
+			query: Query
+		}
+		type Query {
+			hello: String
+		}
+		scalar UUID @specifiedBy(
+			url: "https://tools.ietf.org/html/rfc4122"
+		)
+	`, nil)
+
+	j, err := schema.ToJSON()
+	if err != nil {
+		t.Fatalf("ToJSON failed: %s", err)
+	}
+
+	// Parse the ToJSON output and verify that the UUID scalar type has the
+	// specifiedByURL field populated with the URL from the @specifiedBy directive.
+	var result struct {
+		Schema struct {
+			Types []struct {
+				Kind           string  `json:"kind"`
+				Name           string  `json:"name"`
+				SpecifiedByURL *string `json:"specifiedByURL"`
+			} `json:"types"`
+		} `json:"__schema"`
+	}
+	if err := json.Unmarshal(j, &result); err != nil {
+		t.Fatalf("failed to unmarshal ToJSON output: %s", err)
+	}
+
+	for _, typ := range result.Schema.Types {
+		if typ.Name == "UUID" {
+			if typ.SpecifiedByURL == nil {
+				t.Fatal("specifiedByURL is nil for UUID scalar in ToJSON output, expected \"https://tools.ietf.org/html/rfc4122\"")
+			}
+			if *typ.SpecifiedByURL != "https://tools.ietf.org/html/rfc4122" {
+				t.Fatalf("specifiedByURL = %q, want %q", *typ.SpecifiedByURL, "https://tools.ietf.org/html/rfc4122")
+			}
+			return
+		}
+	}
+	t.Fatal("UUID scalar type not found in ToJSON output")
+}
+
+type testFaultyScalar struct{}
+
+func (testFaultyScalar) ImplementsGraphQLType(name string) bool {
+	return name == "FaultyScalar"
+}
+
+func (f *testFaultyScalar) UnmarshalGraphQL(input any) error {
+	return &testFaultyScalarError{
+		message: "FaultyScalarErrorMessage",
+		code:    "FaultyScalarErrorExtensionCode",
+	}
+}
+
+type testFaultyScalarError struct {
+	message string
+	code    string
+}
+
+func (e *testFaultyScalarError) Error() string {
+	return e.message
+}
+
+func (e *testFaultyScalarError) Extensions() map[string]any {
+	return map[string]any{"code": e.code}
+}
+
+type testFaultyScalarInput struct {
+	Scalar testFaultyScalar
+}
+
+type testFaultyScalarResolver struct{}
+
+func (r *testFaultyScalarResolver) Field(args struct{ Input testFaultyScalar }) string {
+	return "ok"
+}
+
+func (r *testFaultyScalarResolver) Nested(args struct{ Input testFaultyScalarInput }) string {
+	return "ok"
+}
+
+func TestFaultyScalarErrorExtensionsPropagation(t *testing.T) {
+	schema := graphql.MustParseSchema(`
+		scalar FaultyScalar
+
+		input FaultyScalarInput {
+			scalar: FaultyScalar!
+		}
+
+		schema {
+			query: Query
+		}
+
+		type Query {
+			field(input: FaultyScalar!): String!
+			nested(input: FaultyScalarInput!): String!
+		}
+	`, &testFaultyScalarResolver{})
+
+	tests := []struct {
+		name    string
+		query   string
+		vars    map[string]any
+		wantMsg string
+	}{
+		{
+			name:    "direct argument",
+			query:   `query ($input: FaultyScalar!) { field(input: $input) }`,
+			vars:    map[string]any{"input": "some value"},
+			wantMsg: `"input" of type "FaultyScalar!": FaultyScalarErrorMessage`,
+		},
+		{
+			name:    "nested input object",
+			query:   `query ($input: FaultyScalarInput!) { nested(input: $input) }`,
+			vars:    map[string]any{"input": map[string]any{"scalar": "some value"}},
+			wantMsg: `"input" of type "FaultyScalarInput!": "scalar" of type "FaultyScalar!": FaultyScalarErrorMessage`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := schema.Exec(context.Background(), tt.query, "", tt.vars)
+
+			if len(result.Errors) == 0 {
+				t.Fatal("expected errors from faulty scalar, got none")
+			}
+
+			err := result.Errors[0]
+			if err.Message != tt.wantMsg {
+				t.Fatalf("expected error message %q, got %q", tt.wantMsg, err.Message)
+			}
+
+			if err.Extensions == nil {
+				t.Fatal("expected error extensions to be preserved from custom scalar error, got nil")
+			}
+
+			code, ok := err.Extensions["code"]
+			if !ok || code != "FaultyScalarErrorExtensionCode" {
+				t.Fatalf("expected extension code %q, got %v", "FaultyScalarErrorExtensionCode", code)
+			}
+		})
+	}
 }

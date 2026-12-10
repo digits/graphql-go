@@ -3,7 +3,6 @@ package exec
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"reflect"
 	"sync"
@@ -19,9 +18,9 @@ import (
 	"github.com/graph-gophers/graphql-go/trace/tracer"
 )
 
-var bytesBufferPool = sync.Pool{ //nolint:gochecknoglobals
+var outputPool = sync.Pool{ //nolint:gochecknoglobals
 	New: func() any {
-		return &bytes.Buffer{}
+		return new(output)
 	},
 }
 
@@ -52,10 +51,15 @@ type extensionser interface {
 }
 
 func (r *Request) Execute(ctx context.Context, s *resolvable.Schema, op *ast.OperationDefinition) ([]byte, []*errors.QueryError) {
-	var out bytes.Buffer
+	var out output
 	func() {
 		defer r.handlePanic(ctx)
-		sels := selected.ApplyOperation(&r.Request, s, op)
+		sels, err := selected.ApplyOperation(&r.Request, s, op)
+		if err != nil {
+			r.Errs = []*errors.QueryError{err}
+			out.Write([]byte("null"))
+			return
+		}
 		var resolver reflect.Value
 		switch op.Type {
 		case query.Query:
@@ -81,7 +85,7 @@ func (r *Request) Execute(ctx context.Context, s *resolvable.Schema, op *ast.Ope
 		return nil, []*errors.QueryError{errors.Errorf("%s", err)}
 	}
 
-	return out.Bytes(), r.Errs
+	return out.bytes(), r.Errs
 }
 
 type fieldToValidate struct {
@@ -93,37 +97,36 @@ type fieldToExec struct {
 	field    *selected.SchemaField
 	sels     []selected.Selection
 	resolver reflect.Value
-	out      *bytes.Buffer
+	out      *output
 }
 
 func (f *fieldToExec) resolve(ctx context.Context) (reflect.Value, error) {
 	return f.field.Resolve(ctx, f.resolver)
 }
 
-func resolvedToNull(b *bytes.Buffer) bool {
-	return bytes.Equal(b.Bytes(), nullLiteral)
+func resolvedToNull(o *output) bool {
+	return len(o.segs) == 0 && bytes.Equal(o.tail.Bytes(), nullLiteral)
 }
 
-func (r *Request) acquireBuffer() *bytes.Buffer {
+func (r *Request) acquireBuffer() *output {
 	if r.DisableMemoryPooling {
-		return &bytes.Buffer{}
+		return new(output)
 	}
-	b := bytesBufferPool.Get().(*bytes.Buffer)
-	b.Reset()
-	return b
+	return outputPool.Get().(*output)
 }
 
-func (r *Request) releaseBuffer(b *bytes.Buffer) {
+func (r *Request) releaseBuffer(o *output) {
 	if r.DisableMemoryPooling {
 		return
 	}
-	if b == nil {
+	if o == nil {
 		return
 	}
-	if b.Cap() > r.MaxPooledBufferCapacity {
+	if o.tail.Cap() > r.MaxPooledBufferCapacity {
 		return
 	}
-	bytesBufferPool.Put(b)
+	o.Reset() // drops references to large values
+	outputPool.Put(o)
 }
 
 func (r *Request) releaseFieldBuffers(fields []*fieldToExec) {
@@ -133,28 +136,47 @@ func (r *Request) releaseFieldBuffers(fields []*fieldToExec) {
 	}
 }
 
-func (r *Request) execSelections(ctx context.Context, sels []selected.Selection, path *pathSegment, s *resolvable.Schema, resolver reflect.Value, out *bytes.Buffer, serially bool) {
+func (r *Request) execSelections(ctx context.Context, sels []selected.Selection, path *pathSegment, s *resolvable.Schema, resolver reflect.Value, out *output, serially bool) {
 	async := !serially && selected.HasAsyncSel(sels)
 
 	var fields []*fieldToExec
 	collectFieldsToResolve(sels, s, resolver, &fields, make(map[string]*fieldToExec))
 
 	if async {
+		concurrency := cap(r.Limiter)
+		if concurrency <= 0 {
+			concurrency = 1
+		}
 		var wg sync.WaitGroup
 		wg.Add(len(fields))
+		var sem chan struct{}
+		if len(fields) > concurrency {
+			sem = make(chan struct{}, concurrency)
+		}
 		for _, f := range fields {
-			go func(f *fieldToExec) {
+			var releaseSem func()
+			if sem != nil {
+				sem <- struct{}{}
+				var releaseOnce sync.Once
+				releaseSem = func() {
+					releaseOnce.Do(func() { <-sem })
+				}
+			}
+			go func(f *fieldToExec, releaseSem func()) {
 				defer wg.Done()
+				if releaseSem != nil {
+					defer releaseSem()
+				}
 				defer r.handlePanic(ctx)
 				f.out = r.acquireBuffer()
-				execFieldSelection(ctx, r, s, f, &pathSegment{path, f.field.Alias}, true)
-			}(f)
+				execFieldSelection(ctx, r, s, f, &pathSegment{parent: path, value: f.field.Alias, loc: f.field.Loc}, true, releaseSem)
+			}(f, releaseSem)
 		}
 		wg.Wait()
 	} else {
 		for _, f := range fields {
 			f.out = r.acquireBuffer()
-			execFieldSelection(ctx, r, s, f, &pathSegment{path, f.field.Alias}, true)
+			execFieldSelection(ctx, r, s, f, &pathSegment{parent: path, value: f.field.Alias, loc: f.field.Loc}, true, nil)
 		}
 	}
 
@@ -177,7 +199,7 @@ func (r *Request) execSelections(ctx context.Context, sels []selected.Selection,
 		out.WriteString(f.field.Alias)
 		out.WriteByte('"')
 		out.WriteByte(':')
-		out.Write(f.out.Bytes())
+		out.writeOutput(f.out)
 		r.releaseBuffer(f.out)
 		f.out = nil
 	}
@@ -240,7 +262,7 @@ func typeOf(tf *selected.TypenameField, resolver reflect.Value) string {
 	return ""
 }
 
-func execFieldSelection(ctx context.Context, r *Request, s *resolvable.Schema, f *fieldToExec, path *pathSegment, applyLimiter bool) {
+func execFieldSelection(ctx context.Context, r *Request, s *resolvable.Schema, f *fieldToExec, path *pathSegment, applyLimiter bool, releaseSlot func()) {
 	if applyLimiter {
 		r.Limiter <- struct{}{}
 	}
@@ -249,7 +271,7 @@ func execFieldSelection(ctx context.Context, r *Request, s *resolvable.Schema, f
 	var err *errors.QueryError
 
 	traceCtx, finish := r.Tracer.TraceField(ctx, f.field.TraceLabel, f.field.TypeName, f.field.Name, !f.field.Async, f.field.Args)
-	defer func() { finish(err) }() // Digits: fix error defer bug from upstream
+	defer func() { finish(err) }()
 
 	err = func() (err *errors.QueryError) {
 		defer func() {
@@ -269,12 +291,12 @@ func execFieldSelection(ctx context.Context, r *Request, s *resolvable.Schema, f
 			return errors.Errorf("%s", err) // don't execute any more resolvers if context got cancelled
 		}
 
-		resolveCtx := traceCtx // Digits: thread traceCtx to resolvers for proper tracing hierarchy
+		ctx = traceCtx
 		if len(f.sels) > 0 && !r.DisableFieldSelections {
-			resolveCtx = selections.With(resolveCtx, f.sels)
+			ctx = selections.With(ctx, f.sels)
 		}
 		var resolverErr error
-		result, resolverErr = f.resolve(resolveCtx)
+		result, resolverErr = f.resolve(ctx)
 		if resolverErr != nil {
 			err := errors.Errorf("%s", resolverErr)
 			err.Path = path.toSlice()
@@ -291,6 +313,9 @@ func execFieldSelection(ctx context.Context, r *Request, s *resolvable.Schema, f
 	if applyLimiter {
 		<-r.Limiter
 	}
+	if releaseSlot != nil {
+		releaseSlot()
+	}
 
 	if err != nil {
 		// If an error occurred while resolving a field, it should be treated as though the field
@@ -303,7 +328,7 @@ func execFieldSelection(ctx context.Context, r *Request, s *resolvable.Schema, f
 	r.execSelectionSet(traceCtx, f.sels, f.field.Type, path, s, result, f.out)
 }
 
-func (r *Request) execSelectionSet(ctx context.Context, sels []selected.Selection, typ ast.Type, path *pathSegment, s *resolvable.Schema, resolver reflect.Value, out *bytes.Buffer) {
+func (r *Request) execSelectionSet(ctx context.Context, sels []selected.Selection, typ ast.Type, path *pathSegment, s *resolvable.Schema, resolver reflect.Value, out *output) {
 	t, nonNull := unwrapNonNull(typ)
 
 	// a reflect.Value of a nil interface will show up as an Invalid value
@@ -344,11 +369,9 @@ func (r *Request) execSelectionSet(ctx context.Context, sels []selected.Selectio
 
 	case *ast.ScalarTypeDefinition:
 		v := resolver.Interface()
-		data, err := json.Marshal(v)
-		if err != nil {
+		if err := out.writeScalar(v); err != nil {
 			panic(errors.Errorf("could not marshal %v: %s", v, err))
 		}
-		out.Write(data)
 
 	case *ast.EnumTypeDefinition:
 		var stringer fmt.Stringer = resolver
@@ -366,6 +389,9 @@ func (r *Request) execSelectionSet(ctx context.Context, sels []selected.Selectio
 		if !valid {
 			err := errors.Errorf("Invalid value %s.\nExpected type %s, found %s.", name, t.Name, name)
 			err.Path = path.toSlice()
+			if loc := path.location(); loc != (errors.Location{}) {
+				err.Locations = []errors.Location{loc}
+			}
 			r.AddError(err)
 			out.WriteString("null")
 			return
@@ -379,9 +405,9 @@ func (r *Request) execSelectionSet(ctx context.Context, sels []selected.Selectio
 	}
 }
 
-func (r *Request) execList(ctx context.Context, sels []selected.Selection, typ *ast.List, path *pathSegment, s *resolvable.Schema, resolver reflect.Value, out *bytes.Buffer) {
+func (r *Request) execList(ctx context.Context, sels []selected.Selection, typ *ast.List, path *pathSegment, s *resolvable.Schema, resolver reflect.Value, out *output) {
 	l := resolver.Len()
-	entryouts := make([]*bytes.Buffer, l)
+	entryouts := make([]*output, l)
 
 	if selected.HasAsyncSel(sels) {
 		// Limit the number of concurrent goroutines spawned as it can lead to large
@@ -400,14 +426,14 @@ func (r *Request) execList(ctx context.Context, sels []selected.Selection, typ *
 				defer wg.Done()
 				defer func() { <-sem }()
 				defer r.handlePanic(ctx)
-				r.execSelectionSet(ctx, sels, typ.OfType, &pathSegment{path, i}, s, resolver.Index(i), entryouts[i])
+				r.execSelectionSet(ctx, sels, typ.OfType, &pathSegment{parent: path, value: i}, s, resolver.Index(i), entryouts[i])
 			}(i)
 		}
 		wg.Wait()
 	} else {
 		for i := range l {
 			entryouts[i] = r.acquireBuffer()
-			r.execSelectionSet(ctx, sels, typ.OfType, &pathSegment{path, i}, s, resolver.Index(i), entryouts[i])
+			r.execSelectionSet(ctx, sels, typ.OfType, &pathSegment{parent: path, value: i}, s, resolver.Index(i), entryouts[i])
 		}
 	}
 
@@ -430,7 +456,7 @@ func (r *Request) execList(ctx context.Context, sels []selected.Selection, typ *
 		if i > 0 {
 			out.WriteByte(',')
 		}
-		out.Write(entryout.Bytes())
+		out.writeOutput(entryout)
 		r.releaseBuffer(entryout)
 		entryouts[i] = nil
 	}
@@ -447,6 +473,7 @@ func unwrapNonNull(t ast.Type) (ast.Type, bool) {
 type pathSegment struct {
 	parent *pathSegment
 	value  any
+	loc    errors.Location
 }
 
 func (p *pathSegment) toSlice() []any {
@@ -454,4 +481,13 @@ func (p *pathSegment) toSlice() []any {
 		return nil
 	}
 	return append(p.parent.toSlice(), p.value)
+}
+
+func (p *pathSegment) location() errors.Location {
+	for ; p != nil; p = p.parent {
+		if p.loc != (errors.Location{}) {
+			return p.loc
+		}
+	}
+	return errors.Location{}
 }

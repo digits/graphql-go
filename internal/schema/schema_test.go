@@ -1,13 +1,286 @@
 package schema_test
 
 import (
+	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/graph-gophers/graphql-go/ast"
+	qerrors "github.com/graph-gophers/graphql-go/errors"
 	"github.com/graph-gophers/graphql-go/internal/schema"
+	"github.com/graph-gophers/graphql-go/introspection"
 )
+
+func TestDescriptionBeforeExtension(t *testing.T) {
+	extensions := []struct {
+		name string
+		base string
+		ext  string
+	}{
+		{"schema", `type Query { x: String }`, `extend schema { query: Query }`},
+		{"type", `type Query { x: String }`, `extend type Query { y: String }`},
+		{"interface", `interface Node { x: String }`, `extend interface Node { y: String }`},
+		{"union", `type A { x: String } type B { x: String } union U = A`, `extend union U = B`},
+		{"enum", `enum E { A }`, `extend enum E { B }`},
+		{"input", `input I { x: String }`, `extend input I { y: String }`},
+		{"scalar", `scalar S`, `extend scalar S @specifiedBy(url: "https://example.com")`},
+	}
+
+	descriptions := []struct {
+		name string
+		text string
+	}{
+		{"string", `"description"`},
+		{"empty string", `""`},
+		{"block", "\"\"\"\nDescription\n\"\"\""},
+		{"empty block", `""""""`},
+		{"embedded syntax", `"secret \" extend type Query { admin: String }"`},
+		{"untrusted text", `"` + strings.Repeat("x", 4096) + `"`},
+	}
+
+	for _, extension := range extensions {
+		for _, description := range descriptions {
+			for _, useStrings := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/stringDescriptions=%t", extension.name, description.name, useStrings), func(t *testing.T) {
+					sdl := extension.base + "\n   " + description.text + "\n# comment\n" + extension.ext
+					_, err := schema.ParseSchema(sdl, useStrings)
+					var queryErr *qerrors.QueryError
+					if !errors.As(err, &queryErr) || !errors.Is(err, qerrors.ErrSyntax) {
+						t.Fatalf("expected syntax error, got %v", err)
+					}
+					if queryErr.Message != "syntax error: descriptions are not allowed on type system extensions" {
+						t.Fatalf("unexpected error: %v", queryErr)
+					}
+					if len(queryErr.Locations) != 1 || queryErr.Locations[0] != (qerrors.Location{Line: 2, Column: 4}) {
+						t.Fatalf("expected description location, got %v", queryErr.Locations)
+					}
+				})
+			}
+		}
+		if extension.name == "scalar" {
+			continue
+		}
+		for _, useStrings := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/comment/stringDescriptions=%t", extension.name, useStrings), func(t *testing.T) {
+				if _, err := schema.ParseSchema(extension.base+"\n# description-like comment\n"+extension.ext, useStrings); err != nil {
+					t.Fatalf("comment before extension should be accepted: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestSchemaDefaultValues(t *testing.T) {
+	tests := []struct {
+		name string
+		sdl  string
+		want string
+	}{
+		{"interface argument", `interface Node { f(x: Int = "bad"): Int }`, `argument of Node.f "x"`},
+		{"extended field argument", `type Query { f: Int } extend type Query { g(x: Boolean = 1): Int }`, `argument of Query.g "x"`},
+		{"input field", `input I { x: [Int!] = [1, null] }`, `field of I "x"`},
+		{"directive argument", `directive @d(x: E = B) on FIELD enum E { A }`, `argument of @d "x"`},
+		{"int out of range", `type Query { f(x: Int = 2147483648): Int }`, `Int cannot represent`},
+		{"wrong scalar shape", `type Query { f(x: String = [1]): Int }`, `expected value of type`},
+		{"unknown input field", `input I { x: Int } type Query { f(x: I = {y: 1}): Int }`, `field "y" is not defined`},
+		{"duplicate input field", `input I { x: Int } type Query { f(x: I = {x: 1, x: 2}): Int }`, `field "x" is provided more than once`},
+		{"missing required input field", `input I { x: Int! } type Query { f(x: I = {}): Int }`, `field "I.x" of required type`},
+		{"nested input field", `input I { x: Int! } type Query { f(x: [I] = [{x: "bad"}]): Int }`, `Int cannot represent`},
+		{"oneof empty", `input I @oneOf { x: Int y: Int } type Query { f(x: I = {}): Int }`, `must specify exactly one field`},
+		{"oneof multiple", `input I @oneOf { x: Int y: Int } type Query { f(x: I = {x: 1, y: 2}): Int }`, `must specify exactly one field`},
+		{"oneof null", `input I @oneOf { x: Int } type Query { f(x: I = {x: null}): Int }`, `field "I.x" must be non-null`},
+		{"valid coercions", `input I { x: Int! = 1 } type Query { f(a: [Int!] = 1, b: I = {}, c: String = null): Int }`, ""},
+		{"valid oneof", `input I @oneOf { x: Int } type Query { f(x: I = {x: 1}): Int }`, ""},
+		{"custom scalar object", `scalar JSON type Query { f(x: JSON = {a: [1, true]}): Int }`, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := schema.ParseSchema(tt.sdl, false)
+			if tt.want == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("expected error containing %q, got %v", tt.want, err)
+			}
+		})
+	}
+}
+
+func TestDescriptionsOnDefinitionsRemainSupported(t *testing.T) {
+	sdl := `"type description"
+		type Query {
+			"field description"
+			field("argument description" arg: String): String
+		}`
+	s, err := schema.ParseSchema(sdl, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	query := s.Types["Query"].(*ast.ObjectTypeDefinition)
+	field := query.Fields.Get("field")
+	arg := field.Arguments.Get("arg")
+	if query.Desc != "type description" || field.Desc != "field description" || arg.Desc != "argument description" {
+		t.Fatalf("unexpected descriptions: type=%q field=%q argument=%q", query.Desc, field.Desc, arg.Desc)
+	}
+}
+
+func TestDirectiveArgumentValuesAreValidated(t *testing.T) {
+	tests := []struct {
+		name    string
+		sdl     string
+		wantErr string
+	}{
+		{
+			name: "accepts valid enum value",
+			sdl: `enum Size { SMALL MEDIUM }
+				directive @tshirt(size: Size!) on OBJECT
+				type Shirt @tshirt(size: MEDIUM) { color: String }
+				type Query { shirt: Shirt }`,
+		},
+		{
+			name: "rejects invalid enum value",
+			sdl: `enum Size { SMALL MEDIUM }
+				directive @tshirt(size: Size) on OBJECT
+				type Shirt @tshirt(size: MEDUIM) { color: String }
+				type Query { shirt: Shirt }`,
+			wantErr: `invalid value MEDUIM for argument "size" of directive "tshirt"`,
+		},
+		{
+			name: "rejects null for non-null argument",
+			sdl: `directive @limit(value: Int!) on OBJECT
+				type Item @limit(value: null) { name: String }
+				type Query { item: Item }`,
+			wantErr: `invalid value null for argument "value" of directive "limit"`,
+		},
+		{
+			name: "rejects invalid scalar value",
+			sdl: `directive @limit(value: Int) on OBJECT
+				type Item @limit(value: "many") { name: String }
+				type Query { item: Item }`,
+			wantErr: `invalid value "many" for argument "value" of directive "limit"`,
+		},
+		{
+			name: "validates list elements",
+			sdl: `enum Size { SMALL MEDIUM }
+				directive @sizes(values: [Size!]) on OBJECT
+				type Item @sizes(values: [SMALL, MEDUIM]) { name: String }
+				type Query { item: Item }`,
+			wantErr: `invalid value [SMALL, MEDUIM] for argument "values" of directive "sizes"`,
+		},
+		{
+			name: "validates input object required fields",
+			sdl: `input Options { count: Int! }
+				directive @options(value: Options) on OBJECT
+				type Item @options(value: {}) { name: String }
+				type Query { item: Item }`,
+			wantErr: `invalid value {} for argument "value" of directive "options"`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := schema.ParseSchema(tt.sdl, false)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("expected no error, got: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("expected error containing %q, got: %v", tt.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestIntrospectionDescriptionPresence(t *testing.T) {
+	sdl := `
+		"" type Query {
+			"" field("" arg: String, missing: String, "text" text: String): String
+			plain: String
+		}
+		extend type Query { "" extended: String }
+		"" interface Node { "" name: String }
+		"" union Search = Query
+		"" enum Choice { "" EMPTY PLAIN "text" TEXT }
+		"" input Input { "" empty: String plain: String "text" text: String }
+		"" scalar Custom
+		type Undescribed { value: String }
+		"" directive @empty("" arg: String, missing: String) on FIELD
+		directive @plain on FIELD
+		# comment description
+		type Commented { value: String }
+	`
+	for _, useStrings := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stringDescriptions=%t", useStrings), func(t *testing.T) {
+			s, err := schema.ParseSchema(sdl, useStrings)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check := func(label string, got *string, want *string) {
+				t.Helper()
+				if got == nil && want == nil {
+					return
+				}
+				if got == nil || want == nil || *got != *want {
+					format := func(value *string) string {
+						if value == nil {
+							return "null"
+						}
+						return fmt.Sprintf("%q", *value)
+					}
+					t.Errorf("%s: got %s, want %s", label, format(got), format(want))
+				}
+			}
+			empty, text, comment := "", "text", "comment description"
+			var wantEmpty, wantText, wantComment *string
+			if useStrings {
+				wantEmpty, wantText = &empty, &text
+			} else {
+				wantComment = &comment
+			}
+			for _, name := range []string{"Query", "Node", "Search", "Choice", "Input", "Custom"} {
+				check(name, introspection.WrapType(s.Types[name]).Description(), wantEmpty)
+			}
+			check("Undescribed", introspection.WrapType(s.Types["Undescribed"]).Description(), nil)
+			check("Commented", introspection.WrapType(s.Types["Commented"]).Description(), wantComment)
+
+			fields := *introspection.WrapType(s.Types["Query"]).Fields(&struct{ IncludeDeprecated bool }{})
+			check("field", fields[0].Description(), wantEmpty)
+			check("plain field", fields[1].Description(), nil)
+			check("extension field", fields[2].Description(), wantEmpty)
+			args := fields[0].Args(&struct{ IncludeDeprecated bool }{})
+			check("argument", args[0].Description(), wantEmpty)
+			check("plain argument", args[1].Description(), nil)
+			check("text argument", args[2].Description(), wantText)
+
+			values := *introspection.WrapType(s.Types["Choice"]).EnumValues(&struct{ IncludeDeprecated bool }{})
+			check("enum value", values[0].Description(), wantEmpty)
+			check("plain enum value", values[1].Description(), nil)
+			check("text enum value", values[2].Description(), wantText)
+			inputs := *introspection.WrapType(s.Types["Input"]).InputFields(&struct{ IncludeDeprecated bool }{})
+			check("input field", inputs[0].Description(), wantEmpty)
+			check("plain input field", inputs[1].Description(), nil)
+			check("text input field", inputs[2].Description(), wantText)
+
+			for _, directive := range introspection.WrapSchema(s).Directives() {
+				switch directive.Name() {
+				case "empty":
+					check("directive", directive.Description(), wantEmpty)
+					args := directive.Args(&struct{ IncludeDeprecated bool }{})
+					check("directive argument", args[0].Description(), wantEmpty)
+					check("plain directive argument", args[1].Description(), nil)
+				case "plain":
+					check("plain directive", directive.Description(), nil)
+				}
+			}
+			check("list", introspection.WrapType(&ast.List{OfType: s.Types["Query"]}).Description(), nil)
+		})
+	}
+}
 
 func TestParse(t *testing.T) {
 	for _, test := range []struct {
@@ -39,7 +312,7 @@ func TestParse(t *testing.T) {
 		{
 			name: "Parses implementing type without providing required fields",
 			sdl: `
-			interface Greeting { 
+			interface Greeting {
 				message: String!
 			}
 			type Welcome implements Greeting {
@@ -59,7 +332,7 @@ func TestParse(t *testing.T) {
 			name: "Parses type with description string",
 			sdl: `
 			"Single line description."
-			type Type { 
+			type Type {
 				field: String
 			}`,
 			useStringDescriptions: true,
@@ -250,8 +523,8 @@ Second line of the description.
 			name: "Description is correctly parsed for non-described types",
 			sdl: `
 			"Some description."
-			scalar MyInt 
-			type Type { 
+			scalar MyInt
+			type Type {
 				field: String
 			}`,
 			useStringDescriptions: true,
@@ -272,8 +545,8 @@ Second line of the description.
 			# Multi-line
 			# comment.
 			" This description should be ignored. "
-			scalar MyInt 
-			type Type { 
+			scalar MyInt
+			type Type {
 				field: String
 			}`,
 			validateSchema: func(s *ast.Schema) error {
@@ -607,7 +880,7 @@ Second line of the description.
 			type Coloured {
 				Colour: String!
 			}
-			
+
 			extend union Item = Coloured
 			`,
 			validateSchema: func(s *ast.Schema) error {
@@ -663,7 +936,7 @@ Second line of the description.
 				}
 				for _, pt := range typ.Values {
 					if _, ok := posible[pt.Name.Name]; !ok {
-						return fmt.Errorf("Unexpected possible type %q", pt.Name)
+						return fmt.Errorf("Unexpected possible type %q", pt.Name.Name)
 					}
 				}
 				categoryField := typ.Values.Get("category")
@@ -708,7 +981,7 @@ Second line of the description.
 				name: String!
 			}`,
 			validateError: func(err error) error {
-				msg := `extended field {"name" {'\x06' '\x05'}} already exists`
+				msg := `extended field "name" already exists`
 				if err == nil || err.Error() != msg {
 					return fmt.Errorf("expected error %q, but got %q", msg, err)
 				}
@@ -1428,6 +1701,839 @@ func TestInterfaceImplementsInterface(t *testing.T) {
 					t.Fatal(err2)
 				}
 			}
+		})
+	}
+}
+
+func TestSchemaValidatesInputOutputTypes(t *testing.T) {
+	tests := []struct {
+		name string
+		sdl  string
+	}{
+		{
+			name: "Object type used as input object field",
+			sdl: `
+				type Query {
+					field(arg: SomeInputObject): String
+				}
+
+				type SomeObject {
+					field: String
+				}
+
+				input SomeInputObject {
+					badField: SomeObject
+				}
+			`,
+		},
+		{
+			name: "Object type used as field argument",
+			sdl: `
+				type Query {
+					hello(input: HelloInput): String!
+				}
+				type HelloInput {
+					name: String
+				}
+			`,
+		},
+		{
+			name: "Interface type used as input object field",
+			sdl: `
+				type Query {
+					field(arg: SomeInputObject): String
+				}
+
+				interface SomeInterface {
+					field: String
+				}
+
+				input SomeInputObject {
+					badField: SomeInterface
+				}
+			`,
+		},
+		{
+			name: "Union type used as input object field",
+			sdl: `
+				type Query {
+					field(arg: SomeInputObject): String
+				}
+
+				type TypeA {
+					field: String
+				}
+				type TypeB {
+					field: String
+				}
+
+				union SomeUnion = TypeA | TypeB
+
+				input SomeInputObject {
+					badField: SomeUnion
+				}
+			`,
+		},
+		{
+			name: "Input object used as output field type",
+			sdl: `
+				type Query {
+					field: SomeInputObject
+				}
+
+				input SomeInputObject {
+					name: String
+				}
+			`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := schema.ParseSchema(tt.sdl, false)
+			if err == nil {
+				t.Fatal("expected error for invalid type usage, but schema was accepted without error")
+			}
+		})
+	}
+}
+
+func TestSchemaValidatesWrappedAndExtendedTypes(t *testing.T) {
+	tests := []struct {
+		name, sdl, want string
+	}{
+		{
+			name: "wrapped input field",
+			sdl:  `type Query { field: String } type Object { field: String } input Input { field: [[Object!]!]! }`,
+			want: `input value "field": type "[[Object!]!]!" is not an input type`,
+		},
+		{
+			name: "interface output field",
+			sdl:  `input Input { field: String } interface Node { field: [Input!]! }`,
+			want: `field "field": type "[Input!]!" is not an output type`,
+		},
+		{
+			name: "extended field argument",
+			sdl:  `type Query { field: String } type Object { field: String } extend type Query { added(arg: [Object!]): String }`,
+			want: `input value "arg": type "[Object!]" is not an input type`,
+		},
+		{
+			name: "directive argument",
+			sdl:  `type Object { field: String } directive @test(arg: [Object!]!) on FIELD_DEFINITION`,
+			want: `directive "test" argument "arg": type "[Object!]!" is not an input type`,
+		},
+		{
+			name: "valid input and output types",
+			sdl: `
+				scalar Custom
+				enum Choice { A B }
+				input Input { scalar: Custom, choice: [Choice!], nested: Input }
+				interface Node { field(arg: [Input!]): [Choice!]! }
+				type Query { field(arg: [Input!]): [Choice!]!, object: Object, node: Node, result: Result }
+				type Object { field: Custom }
+				union Result = Object
+				directive @test(arg: [Input!]) on FIELD_DEFINITION
+			`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := schema.ParseSchema(tt.sdl, false)
+			if tt.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+
+			var qerr *qerrors.QueryError
+			if !errors.As(err, &qerr) || qerr.Message != tt.want {
+				t.Fatalf("expected GraphQL error message %q, got %v", tt.want, err)
+			}
+		})
+	}
+}
+
+func TestRejectsDuplicateInterfaceImplementation(t *testing.T) {
+	tests := []struct {
+		name          string
+		sdl           string
+		validateError func(err error) error
+	}{
+		{
+			name: "Object declares same interface twice",
+			sdl: `
+			interface NonUniqInterface {
+				f: String
+			}
+			interface AnotherInterface {
+				f: String
+			}
+			type SomeObject implements NonUniqInterface & AnotherInterface & NonUniqInterface {
+				f: String
+			}`,
+			validateError: func(err error) error {
+				if err == nil {
+					return fmt.Errorf("expected error for duplicate interface implementation, but got <nil>")
+				}
+				return nil
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := schema.ParseSchema(tt.sdl, false)
+			if err2 := tt.validateError(err); err2 != nil {
+				t.Fatal(err2)
+			}
+		})
+	}
+}
+
+func TestNoDuplicatePossibleTypesWhenInterfaceRepeated(t *testing.T) {
+	sdl := `
+		interface Node {
+			id: ID!
+		}
+		type User implements Node & Node {
+			id: ID!
+			name: String!
+		}
+	`
+	s, err := schema.ParseSchema(sdl, false)
+	if err != nil {
+		// If the parser rejects duplicate interface names, that is acceptable
+		// correct behavior — no duplicate PossibleTypes can result.
+		return
+	}
+
+	nodeType, ok := s.Types["Node"].(*ast.InterfaceTypeDefinition)
+	if !ok {
+		t.Fatal("interface Node not found")
+	}
+
+	if len(nodeType.PossibleTypes) != 1 {
+		t.Fatalf("expected 1 possible type for Node, got %d", len(nodeType.PossibleTypes))
+	}
+	if nodeType.PossibleTypes[0].Name != "User" {
+		t.Errorf("expected possible type to be User, got %s", nodeType.PossibleTypes[0].Name)
+	}
+}
+
+func TestExtendNonRepeatableDirective(t *testing.T) {
+	tests := []struct {
+		name string
+		sdl  string
+	}{
+		{
+			name: "extend type repeats non-repeatable directive",
+			sdl: `
+			directive @foo on OBJECT
+			type Query {
+				someField: String
+			}
+			type TestObject @foo {
+				field: String
+			}
+			extend type TestObject @foo {
+				newField: String
+			}
+			`,
+		},
+		{
+			name: "extend interface repeats non-repeatable directive",
+			sdl: `
+			directive @foo on INTERFACE
+			type Query {
+				someField: String
+			}
+			interface TestInterface @foo {
+				field: String
+			}
+			extend interface TestInterface @foo {
+				newField: String
+			}
+			`,
+		},
+		{
+			name: "extend union repeats non-repeatable directive",
+			sdl: `
+			directive @foo on UNION
+			type Query {
+				someField: String
+			}
+			type A { field: String }
+			type B { field: String }
+			union TestUnion @foo = A
+			extend union TestUnion @foo = B
+			`,
+		},
+		{
+			name: "extend enum repeats non-repeatable directive",
+			sdl: `
+			directive @foo on ENUM
+			type Query {
+				someField: String
+			}
+			enum TestEnum @foo {
+				A
+			}
+			extend enum TestEnum @foo {
+				B
+			}
+			`,
+		},
+		{
+			name: "extend input repeats non-repeatable directive",
+			sdl: `
+			directive @foo on INPUT_OBJECT
+			type Query {
+				someField: String
+			}
+			input TestInput @foo {
+				field: String
+			}
+			extend input TestInput @foo {
+				newField: String
+			}
+			`,
+		},
+		{
+			name: "extend schema repeats non-repeatable directive",
+			sdl: `
+			directive @foo on SCHEMA
+			type Query {
+				someField: String
+			}
+			schema @foo {
+				query: Query
+			}
+			extend schema @foo
+			`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := schema.ParseSchema(tt.sdl, false)
+			if err == nil {
+				t.Fatal("expected error for non-repeatable directive repeated via extend, but got <nil>")
+			}
+			if !strings.Contains(err.Error(), "non repeatable") && !strings.Contains(err.Error(), "can only be used once") {
+				t.Fatalf("expected non-repeatable directive error, but got: %q", err.Error())
+			}
+		})
+	}
+}
+
+func TestExtendInputObjectDirectivesAreMerged(t *testing.T) {
+	tests := []struct {
+		name           string
+		sdl            string
+		validateError  func(err error) error
+		validateSchema func(s *ast.Schema) error
+	}{
+		{
+			name: "Extend input object type with directive",
+			sdl: `
+			directive @oneOf on INPUT_OBJECT
+
+			input SomeInput {
+				first: String
+			}
+
+			extend input SomeInput @oneOf {
+				second: Int
+			}
+			`,
+			validateSchema: func(s *ast.Schema) error {
+				typ, ok := s.Types["SomeInput"].(*ast.InputObject)
+				if !ok {
+					return fmt.Errorf("type %q not found", "SomeInput")
+				}
+
+				// Fields from the extension should be merged
+				if len(typ.Values) != 2 {
+					return fmt.Errorf("expected 2 fields, but got %d", len(typ.Values))
+				}
+				if typ.Values.Get("first") == nil {
+					return fmt.Errorf("field %q not found", "first")
+				}
+				if typ.Values.Get("second") == nil {
+					return fmt.Errorf("field %q not found", "second")
+				}
+
+				// Directives from the extension should also be merged
+				d := typ.Directives.Get("oneOf")
+				if d == nil {
+					return fmt.Errorf("expected @oneOf directive on SomeInput after extension, but Directives.Get(\"oneOf\") returned nil")
+				}
+
+				return nil
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s, err := schema.ParseSchema(tt.sdl, false)
+			if err != nil {
+				if tt.validateError == nil {
+					t.Fatal(err)
+				}
+				if err2 := tt.validateError(err); err2 != nil {
+					t.Fatal(err2)
+				}
+			}
+			if tt.validateSchema != nil {
+				if err := tt.validateSchema(s); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestDuplicateSchemaNames(t *testing.T) {
+	syntaxError := func(message string) error {
+		return &qerrors.QueryError{Err: qerrors.ErrSyntax, Message: "syntax error: " + message}
+	}
+	tests := []struct {
+		name string
+		sdl  string
+		want error
+	}{
+		{"objects", `type Foo { id: Int } type Foo { id: String }`, syntaxError(`type "Foo" already declared`)},
+		{"different type kinds", `type Foo { id: Int } scalar Foo`, syntaxError(`type "Foo" already declared`)},
+		{"directives", `directive @foo on FIELD directive @foo on FIELD`, syntaxError(`directive "@foo" already declared`)},
+		{"interfaces", `interface Node { id: ID } interface Node { id: ID }`, syntaxError(`type "Node" already declared`)},
+		{"unions", `type A { x: Int } union U = A union U = A`, syntaxError(`type "U" already declared`)},
+		{"enums", `enum E { A } enum E { B }`, syntaxError(`type "E" already declared`)},
+		{"inputs", `input I { x: Int } input I { y: Int }`, syntaxError(`type "I" already declared`)},
+		{"scalars", `scalar S scalar S`, syntaxError(`type "S" already declared`)},
+		{"built-in scalar twice", `scalar String scalar String`, syntaxError(`type "String" already declared`)},
+		{"built-in directive twice", `directive @skip on FIELD directive @skip on FIELD`, syntaxError(`directive "@skip" already declared`)},
+		{"interface implements twice", `interface A { x: Int } interface B implements A & A { x: Int }`, qerrors.Errorf(`interface "B" implements interface "A" more than once`)},
+		{"interface extension repeats implementation", `interface A { x: Int } interface B implements A { x: Int } extend interface B implements A { y: Int }`, qerrors.Errorf(`interface "B" implements interface "A" more than once`)},
+		{"interface extensions repeat implementation", `interface A { x: Int } interface B { x: Int } extend interface B implements A { y: Int } extend interface B implements A { z: Int }`, qerrors.Errorf(`interface "B" implements interface "A" more than once`)},
+		{"interface extension validates implementation", `interface A { x: Int } interface B { y: Int } extend interface B implements A { z: Int }`, qerrors.Errorf(`interface "A" expects field "x" but "B" does not provide it`)},
+		{"object extension repeats implementation", `interface A { x: Int } type B { x: Int } extend type B implements A & A { y: Int }`, errors.New(`interface "A" implemented in the extension is already implemented in "B"`)},
+		{"object extensions repeat implementation", `interface A { x: Int } type B { x: Int } extend type B implements A { y: Int } extend type B implements A { z: Int }`, errors.New(`interface "A" implemented in the extension is already implemented in "B"`)},
+		{"union member twice", `type A { x: Int } union U = A | A`, qerrors.Errorf(`union type "A" already declared in "U"`)},
+		{"union extension repeats member", `type A { x: Int } type B { x: Int } union U = A extend union U = B | B`, errors.New(`union type "B" already declared in "U"`)},
+		{"union extensions repeat member", `type A { x: Int } type B { x: Int } union U = A extend union U = B extend union U = B`, errors.New(`union type "B" already declared in "U"`)},
+		{"built-ins declared once", `scalar String directive @skip(if: Boolean!) on FIELD type Query { x: String }`, nil},
+		{"separate namespaces", `scalar A directive @A on FIELD`, nil},
+		{"valid type extension", `type A { x: Int } extend type A { y: Int }`, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parseSchema(t, tt.sdl, tt.want)
+		})
+	}
+	t.Run("valid interface extension", func(t *testing.T) {
+		s := parseSchema(t, `interface A { x: Int } interface B { x: Int } extend interface B implements A { y: Int }`, nil)
+		iface := s.Types["B"].(*ast.InterfaceTypeDefinition)
+		if len(iface.Interfaces) != 1 || iface.Interfaces[0].Name != "A" {
+			t.Fatalf("expected interface B to implement A, got %v", iface.Interfaces)
+		}
+	})
+}
+
+func TestInputObjectCircularReferences(t *testing.T) {
+	tests := []struct {
+		name string
+		sdl  string
+		want error
+	}{
+		{"breakable references", `type Query { field(arg: A): String } input A { self: A array: [A] nonNullArray: [A]! nonNullElements: [A!]! other: B } input B { parent: A }`, nil},
+		{"self reference", `type Query { field(arg: A): String } input A { self: A! }`, qerrors.Errorf(`Cannot reference Input Object "A" within itself through a series of non-null fields: "self"`)},
+		{"three object cycle", `type Query { field(arg: A): String } input A { toB: B! } input B { toC: C! } input C { toA: A! }`, qerrors.Errorf(`Cannot reference Input Object "A" within itself through a series of non-null fields: "toB.toC.toA"`)},
+		{"multiple cycles", `type Query { field(arg: A): String } input A { toB: B! } input B { toA: A! toC: C! } input C { toB: B! self: C! }`, qerrors.Errorf(`Cannot reference Input Object "A" within itself through a series of non-null fields: "toB.toA"`)},
+		{"cycle excludes leading path", `input A { toB: B! } input B { toC: C! } input C { toB: B! }`, qerrors.Errorf(`Cannot reference Input Object "B" within itself through a series of non-null fields: "toC.toB"`)},
+		{"extension creates unused cycle", `type Query { field: String } input A { value: String } extend input A { toB: B! } input B { toA: A! }`, qerrors.Errorf(`Cannot reference Input Object "A" within itself through a series of non-null fields: "toB.toA"`)},
+		{"nullable edge breaks cycle", `input A { toB: B! } input B { toA: A }`, nil},
+		{"list edge breaks cycle", `input A { toB: B! } input B { toA: [A!]! }`, nil},
+		{"shared dependency is not a cycle", `input A { first: B! second: C! } input B { toC: C! } input C { value: String! }`, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parseSchema(t, tt.sdl, tt.want)
+		})
+	}
+}
+
+func parseSchema(t *testing.T, sdl string, want error) *ast.Schema {
+	t.Helper()
+	s, err := schema.ParseSchema(sdl, false)
+	if reflect.TypeOf(err) != reflect.TypeOf(want) {
+		t.Fatalf("expected error type %T, got %T (%v)", want, err, err)
+	}
+	if want == nil {
+		return s
+	}
+	if werr, ok := errors.AsType[*qerrors.QueryError](want); ok {
+		got := err.(*qerrors.QueryError)
+		if got.Message != werr.Message || errors.Is(err, qerrors.ErrSyntax) != errors.Is(want, qerrors.ErrSyntax) {
+			t.Fatalf("expected error %q (syntax: %t), got %q (syntax: %t)", werr.Message, errors.Is(want, qerrors.ErrSyntax), got.Message, errors.Is(err, qerrors.ErrSyntax))
+		}
+	} else if err.Error() != want.Error() {
+		t.Fatalf("expected error %q, got %q", want.Error(), err.Error())
+	}
+	return nil
+}
+
+func TestVariableNotAllowedInSchemaDirectiveArgument(t *testing.T) {
+	varErr := &qerrors.QueryError{Err: qerrors.ErrSyntax, Message: "syntax error: variable not allowed"}
+	tests := []struct {
+		name string
+		sdl  string
+		want error
+	}{
+		{"variable in directive argument on type definition", `directive @test(arg: String) on OBJECT type Query @test(arg: $var) { hello: String! }`, varErr},
+		{"variable in directive argument on field definition", `directive @test(arg: String) on FIELD_DEFINITION type Query { hello: String! @test(arg: $var) }`, varErr},
+		{"variable nested in list in directive argument on type definition", `directive @test(arg: [String]) on OBJECT type Query @test(arg: [$var]) { hello: String! }`, varErr},
+		{"variable nested in input object", `input Options { value: String } directive @test(arg: Options) on OBJECT type Query @test(arg: {value: $var}) { hello: String }`, varErr},
+		{"variable on argument definition", `directive @test(arg: String) on ARGUMENT_DEFINITION type Query { hello(name: String @test(arg: $var)): String }`, varErr},
+		{"variable on schema extension", `directive @test(arg: String) on SCHEMA type Query { hello: String } extend schema @test(arg: $var)`, varErr},
+		{"constant nested values are allowed", `input Options { values: [String] } directive @test(arg: Options) on OBJECT type Query @test(arg: {values: ["literal"]}) { hello: String }`, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parseSchema(t, tt.sdl, tt.want)
+		})
+	}
+}
+
+func TestExtendWithoutFieldsFollowedByExtend(t *testing.T) {
+	sdl := `
+		interface Greeting {
+			field: String
+		}
+		interface Farewell {
+			field: String
+			extra: String
+		}
+		type Hello implements Greeting {
+			field: String
+			extra: String
+		}
+		extend type Hello implements Farewell
+		extend type Hello {
+			newField: String
+		}
+	`
+	s, err := schema.ParseSchema(sdl, false)
+	if err != nil {
+		t.Fatalf("expected schema to parse successfully, got error: %v", err)
+	}
+	obj, ok := s.Types["Hello"].(*ast.ObjectTypeDefinition)
+	if !ok {
+		t.Fatal("type Hello not found")
+	}
+	// Hello should implement both Greeting and Farewell, not bogus names
+	// like "extend", "type", "Hello" that result from the parser consuming
+	// too many tokens in the implements clause.
+	expectedInterfaces := []string{"Greeting", "Farewell"}
+	if len(obj.InterfaceNames) != len(expectedInterfaces) {
+		t.Fatalf("expected %d interface names %v, got %d: %v",
+			len(expectedInterfaces), expectedInterfaces,
+			len(obj.InterfaceNames), obj.InterfaceNames)
+	}
+}
+
+func TestParseRejectsSpaceSeparatedInterfaces(t *testing.T) {
+	sdl := `
+		interface Wo {
+			field: String
+		}
+		interface rld {
+			field: String
+		}
+		type Hello implements Wo rld {
+			field: String
+		}
+	`
+	_, err := schema.ParseSchema(sdl, false)
+	if err == nil {
+		t.Fatal("expected syntax error: space-separated interfaces should require '&' separator")
+	}
+}
+
+func TestEnumValuesMustNotBeNamedTrueFalseNull(t *testing.T) {
+	tests := []struct {
+		name string
+		sdl  string
+	}{
+		{
+			name: "rejects enum value named true",
+			sdl:  `enum Status { true }`,
+		},
+		{
+			name: "rejects enum value named false",
+			sdl:  `enum Status { false }`,
+		},
+		{
+			name: "rejects enum value named null",
+			sdl:  `enum Status { null }`,
+		},
+		{
+			name: "rejects enum extension value named true",
+			sdl:  `enum Status { ACTIVE } extend enum Status { true }`,
+		},
+		{
+			name: "rejects enum extension value named false",
+			sdl:  `enum Status { ACTIVE } extend enum Status { false }`,
+		},
+		{
+			name: "rejects enum extension value named null",
+			sdl:  `enum Status { ACTIVE } extend enum Status { null }`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := schema.ParseSchema(tt.sdl, false)
+			if err == nil {
+				t.Fatal("expected an error when using a reserved name as an enum value, but got nil")
+			}
+		})
+	}
+
+	t.Run("allows case-sensitive variants and non-enum uses of true, false, null", func(t *testing.T) {
+		sdl := `
+			enum Status { TRUE FALSE NULL }
+			type Query {
+				true: Status
+				false: Status
+				null: Status
+			}
+		`
+		if _, err := schema.ParseSchema(sdl, false); err != nil {
+			t.Fatalf("expected schema to parse, got error: %v", err)
+		}
+	})
+}
+
+func TestDuplicateOperationTypesInSchemaDefinition(t *testing.T) {
+	tests := []struct {
+		name string
+		sdl  string
+	}{
+		{
+			name: "Duplicate query type in schema definition",
+			sdl: `
+			schema {
+				query: Hello
+				query: Yellow
+			}
+
+			type Hello {
+				bar: String
+			}
+
+			type Yellow {
+				isColor: Boolean
+			}
+			`,
+		},
+		{
+			name: "Duplicate mutation type in schema definition",
+			sdl: `
+			schema {
+				query: Hello
+				mutation: Hello
+				mutation: Yellow
+			}
+
+			type Hello {
+				bar: String
+			}
+
+			type Yellow {
+				isColor: Boolean
+			}
+			`,
+		},
+		{
+			name: "Duplicate subscription type in schema definition",
+			sdl: `
+			schema {
+				query: Hello
+				subscription: Hello
+				subscription: Yellow
+			}
+
+			type Hello {
+				bar: String
+			}
+
+			type Yellow {
+				isColor: Boolean
+			}
+			`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := schema.ParseSchema(tt.sdl, false)
+			if err == nil {
+				t.Fatal("expected error for duplicate operation type in schema definition, but got none")
+			}
+		})
+	}
+}
+
+func TestDuplicateOperationTypesInSchemaExtension(t *testing.T) {
+	tests := []struct {
+		name string
+		sdl  string
+	}{
+		{
+			name: "Schema extension redefines existing query type",
+			sdl: `
+			schema {
+				query: Hello
+			}
+
+			type Hello {
+				bar: String
+			}
+
+			type Yellow {
+				isColor: Boolean
+			}
+
+			extend schema {
+				query: Yellow
+			}
+			`,
+		},
+		{
+			name: "Multiple schema extensions define same operation type",
+			sdl: `
+			schema {
+				query: Hello
+			}
+
+			type Hello {
+				bar: String
+			}
+
+			type Mutation1 {
+				doSomething: String
+			}
+
+			type Mutation2 {
+				doSomethingElse: String
+			}
+
+			extend schema {
+				mutation: Mutation1
+			}
+
+			extend schema {
+				mutation: Mutation2
+			}
+			`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := schema.ParseSchema(tt.sdl, false)
+			if err == nil {
+				t.Fatal("expected error for duplicate operation type in schema extension, but got none")
+			}
+		})
+	}
+}
+
+func TestInputFieldDefinitionDirectiveLocation(t *testing.T) {
+	tests := []struct {
+		name string
+		sdl  string
+		want error
+	}{
+		{
+			name: "directive with INPUT_FIELD_DEFINITION location should be accepted on input object fields",
+			sdl: `
+				directive @inputFieldOnly on INPUT_FIELD_DEFINITION
+
+				input MyInput {
+					field1: String @inputFieldOnly
+				}
+
+				type Query {
+					test(input: MyInput): String
+				}
+			`,
+		},
+		{
+			name: "directive with only ARGUMENT_DEFINITION location should not be accepted on input object fields",
+			sdl: `
+				directive @argOnly on ARGUMENT_DEFINITION
+
+				input MyInput {
+					field1: String @argOnly
+				}
+
+				type Query {
+					test(input: MyInput): String
+				}
+			`,
+			want: qerrors.Errorf(`invalid location "INPUT_FIELD_DEFINITION" for directive "argOnly" (must be one of [ARGUMENT_DEFINITION])`),
+		},
+		{
+			name: "directive with ARGUMENT_DEFINITION location should still work on field arguments",
+			sdl: `
+				directive @argOnly on ARGUMENT_DEFINITION
+
+				type Query {
+					test(name: String @argOnly): String
+				}
+			`,
+		},
+		{
+			name: "directive with both INPUT_FIELD_DEFINITION and ARGUMENT_DEFINITION should work on both",
+			sdl: `
+				directive @both on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+				input MyInput {
+					field1: String @both
+				}
+
+				type Query {
+					test(name: String @both, input: MyInput): String
+				}
+			`,
+		},
+		{
+			name: "directive with INPUT_FIELD_DEFINITION and argument with default value on input field",
+			sdl: `
+				directive @intDir(a: Int!) on INPUT_FIELD_DEFINITION
+
+				input I {
+					i1: Int @intDir(a: 1)
+				}
+
+				type Query {
+					test(i: I): String
+				}
+			`,
+		},
+		{
+			name: "directive with only INPUT_FIELD_DEFINITION location should not be accepted on field arguments",
+			sdl: `
+				directive @inputFieldOnly on INPUT_FIELD_DEFINITION
+
+				type Query {
+					test(name: String @inputFieldOnly): String
+				}
+			`,
+			want: qerrors.Errorf(`invalid location "ARGUMENT_DEFINITION" for directive "inputFieldOnly" (must be one of [INPUT_FIELD_DEFINITION])`),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parseSchema(t, tt.sdl, tt.want)
 		})
 	}
 }

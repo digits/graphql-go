@@ -3,6 +3,7 @@ package common
 import (
 	"bytes"
 	"fmt"
+	"regexp"
 	"strconv"
 	"text/scanner"
 
@@ -11,14 +12,23 @@ import (
 	"github.com/graph-gophers/graphql-go/internal/common/norm"
 )
 
-type syntaxError string
+type syntaxError struct {
+	message  string
+	location errors.Location
+}
+
+var numericLiteralPattern = regexp.MustCompile(`^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$`)
 
 type Lexer struct {
 	sc                    *scanner.Scanner
 	next                  rune
 	comment               bytes.Buffer
 	useStringDescriptions bool
+	depth                 int
 }
+
+// MaxParserDepth is the maximum depth of nested selection sets, inline fragments, list literals, object literals, directive arguments, and list types that the parser will accept. This limit is in place to prevent stack overflows.
+const MaxParserDepth = 1000
 
 type Ident struct {
 	Name string
@@ -41,9 +51,9 @@ func (l *Lexer) CatchSyntaxError(f func()) (errRes *errors.QueryError) {
 	defer func() {
 		if err := recover(); err != nil {
 			if err, ok := err.(syntaxError); ok {
-				errRes = errors.Errorf("syntax error: %s", err)
-				errRes.Err = fmt.Errorf("%w: %s", errors.ErrSyntax, err)
-				errRes.Locations = []errors.Location{l.Location()}
+				errRes = errors.Errorf("syntax error: %s", err.message)
+				errRes.Err = fmt.Errorf("%w: %s", errors.ErrSyntax, err.message)
+				errRes.Locations = []errors.Location{err.location}
 				return
 			}
 			panic(err)
@@ -58,6 +68,13 @@ func (l *Lexer) Peek() rune {
 	return l.next
 }
 
+func (l *Lexer) PeekIdent() string {
+	if l.next != scanner.Ident {
+		return ""
+	}
+	return l.sc.TokenText()
+}
+
 // ConsumeWhitespace consumes whitespace and tokens equivalent to whitespace (e.g. commas and comments).
 //
 // Consumed comment characters will build the description for the next type or field encountered.
@@ -67,6 +84,24 @@ func (l *Lexer) ConsumeWhitespace() {
 	l.comment.Reset()
 	for {
 		l.next = l.sc.Scan()
+
+		if l.next == '-' && l.sc.Peek() == '.' {
+			l.SyntaxError("invalid number, expected digit between \"-\" and \".\"")
+		}
+
+		if l.next == scanner.Float {
+			text := l.sc.TokenText()
+			if len(text) > 0 && text[0] == '.' {
+				l.SyntaxError(fmt.Sprintf("invalid number, expected digit before \".\", did you mean \"0%s\"?", text))
+			}
+		}
+
+		if l.next == scanner.Int || l.next == scanner.Float {
+			r := l.sc.Peek()
+			if r == '_' || r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' {
+				l.SyntaxError(fmt.Sprintf("invalid number, unexpected %q after %q", r, l.sc.TokenText()))
+			}
+		}
 
 		if l.next == ',' {
 			// Similar to white space and line terminators, commas (',') are used to improve the
@@ -145,6 +180,31 @@ func (l *Lexer) ConsumeLiteral() *ast.PrimitiveValue {
 	return lit
 }
 
+func (l *Lexer) consumeNumber(negative bool) *ast.PrimitiveValue {
+	if l.next != scanner.Int && l.next != scanner.Float {
+		l.SyntaxError("expected number")
+	}
+	text := l.sc.TokenText()
+	if negative {
+		text = "-" + text
+	}
+	if !numericLiteralPattern.MatchString(text) {
+		l.SyntaxError("invalid numeric literal")
+	}
+	var err error
+	if l.next == scanner.Int {
+		_, err = strconv.ParseInt(text, 10, 64)
+	} else {
+		_, err = strconv.ParseFloat(text, 64)
+	}
+	if err != nil {
+		l.SyntaxError("numeric literal out of range")
+	}
+	lit := l.ConsumeLiteral()
+	lit.Text = text
+	return lit
+}
+
 func (l *Lexer) ConsumeToken(expected rune) {
 	if l.next != expected {
 		l.SyntaxError(fmt.Sprintf("unexpected %q, expecting %s", l.sc.TokenText(), scanner.TokenString(expected)))
@@ -153,12 +213,19 @@ func (l *Lexer) ConsumeToken(expected rune) {
 }
 
 func (l *Lexer) DescComment() string {
+	desc, _ := l.ConsumeDescription()
+	return desc
+}
+
+// ConsumeDescription also reports whether the selected description is present.
+func (l *Lexer) ConsumeDescription() (string, bool) {
 	comment := l.comment.String()
+	present := l.useStringDescriptions && l.next == scanner.String
 	desc := l.consumeDescription()
 	if l.useStringDescriptions {
-		return desc
+		return desc, present
 	}
-	return comment
+	return comment, comment != ""
 }
 
 func (l *Lexer) DescString() string {
@@ -166,7 +233,22 @@ func (l *Lexer) DescString() string {
 }
 
 func (l *Lexer) SyntaxError(message string) {
-	panic(syntaxError(message))
+	l.SyntaxErrorAt(message, l.Location())
+}
+
+func (l *Lexer) SyntaxErrorAt(message string, location errors.Location) {
+	panic(syntaxError{message: message, location: location})
+}
+
+func (l *Lexer) Descend() {
+	l.depth++
+	if l.depth > MaxParserDepth {
+		l.SyntaxError("maximum nesting depth exceeded")
+	}
+}
+
+func (l *Lexer) Ascend() {
+	l.depth--
 }
 
 func (l *Lexer) Location() errors.Location {
@@ -192,6 +274,13 @@ func (l *Lexer) consumeTripleQuoteComment() string {
 			numQuotes = 0
 		}
 		buf.WriteRune(l.next)
+		if numQuotes == 3 && bytes.HasSuffix(buf.Bytes(), []byte(`\"""`)) {
+			// \""" is an escaped triple quote, not the end of the block string.
+			buf.Truncate(buf.Len() - 4)
+			buf.WriteString(`"""`)
+			numQuotes = 0
+			continue
+		}
 		if numQuotes == 3 || l.next == scanner.EOF {
 			break
 		}
