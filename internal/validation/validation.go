@@ -272,11 +272,6 @@ func validateValue(c *opContext, v *ast.InputValueDefinition, val any, t ast.Typ
 	if path != v.Name.Name {
 		at = fmt.Sprintf(" at %q", path)
 	}
-	// Digits fork: consult bound scalar decoders before applying the built-in rules. See variable_bindings.go.
-	val, t, handled := resolveRuntimeInput(c, v, val, t, at)
-	if handled {
-		return
-	}
 	switch t := t.(type) {
 	case *ast.NonNull:
 		if val == nil {
@@ -377,18 +372,8 @@ func validateValue(c *opContext, v *ast.InputValueDefinition, val any, t ast.Typ
 }
 
 func validScalarVariable(name string, val any) bool {
+	// Digits fork: leave runtime Int coercion to the bound Go packer, as in v0.0.20.
 	switch name {
-	case "Int":
-		switch v := val.(type) {
-		case int:
-			return int64(v) >= math.MinInt32 && int64(v) <= math.MaxInt32
-		case int32:
-			return true
-		case int64:
-			return v >= math.MinInt32 && v <= math.MaxInt32
-		case float64:
-			return v >= math.MinInt32 && v <= math.MaxInt32 && math.Trunc(v) == v
-		}
 	case "Float":
 		switch v := val.(type) {
 		case int, int32, int64:

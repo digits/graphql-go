@@ -7875,19 +7875,23 @@ func TestVariableCoercion_BuiltInScalars(t *testing.T) {
 		gqltesting.RunTests(t, []*gqltesting.Test{
 			{
 				Schema: schema, Query: intQuery, Variables: map[string]any{"v": "1"},
-				ExpectedErrors: variableError("Variable \"v\" has invalid value.\nExpected type \"Int\", found string."),
+				ExpectedErrors: []*gqlerrors.QueryError{{Message: `"value" of type "Int": could not unmarshal "1" (string) into int32: incompatible type: string`}},
+				ExpectedResult: `{"side":"side"}`,
 			},
 			{
 				Schema: schema, Query: intQuery, Variables: map[string]any{"v": 1.5},
-				ExpectedErrors: variableError("Variable \"v\" has invalid value.\nExpected type \"Int\", found float64."),
+				ExpectedErrors: []*gqlerrors.QueryError{{Message: `"value" of type "Int": could not unmarshal 1.5 (float64) into int32: not a 32-bit integer`}},
+				ExpectedResult: `{"side":"side"}`,
 			},
 			{
 				Schema: schema, Query: intQuery, Variables: map[string]any{"v": int64(math.MaxInt32) + 1},
-				ExpectedErrors: variableError("Variable \"v\" has invalid value.\nExpected type \"Int\", found int64."),
+				ExpectedErrors: []*gqlerrors.QueryError{{Message: `"value" of type "Int": could not unmarshal 2147483648 (int64) into int32: not a 32-bit integer`}},
+				ExpectedResult: `{"side":"side"}`,
 			},
 			{
 				Schema: schema, Query: intQuery, Variables: map[string]any{"v": math.NaN()},
-				ExpectedErrors: variableError("Variable \"v\" has invalid value.\nExpected type \"Int\", found float64."),
+				ExpectedErrors: []*gqlerrors.QueryError{{Message: `"value" of type "Int": could not unmarshal NaN (float64) into int32: not a 32-bit integer`}},
+				ExpectedResult: `{"side":"side"}`,
 			},
 			{
 				Schema: schema, Query: floatQuery, Variables: map[string]any{"v": "1"},
@@ -7923,7 +7927,8 @@ func TestVariableCoercion_BuiltInScalars(t *testing.T) {
 			},
 			{
 				Schema: schema, Query: listQuery, Variables: map[string]any{"v": []any{1, "bad"}},
-				ExpectedErrors: variableError("Variable \"v\" has invalid value at \"v[1]\".\nExpected type \"Int\", found string."),
+				ExpectedErrors: []*gqlerrors.QueryError{{Message: `"value" of type "[Int!]!": could not unmarshal "bad" (string) into int32: incompatible type: string`}},
+				ExpectedResult: `{"side":"side"}`,
 			},
 			{
 				Schema: schema, Query: listQuery, Variables: map[string]any{"v": []any{nil}},
@@ -7931,15 +7936,18 @@ func TestVariableCoercion_BuiltInScalars(t *testing.T) {
 			},
 			{
 				Schema: schema, Query: listQuery, Variables: map[string]any{"v": "bad"},
-				ExpectedErrors: variableError("Variable \"v\" has invalid value.\nExpected type \"Int\", found string."),
+				ExpectedErrors: []*gqlerrors.QueryError{{Message: `"value" of type "[Int!]!": could not unmarshal "bad" (string) into int32: incompatible type: string`}},
+				ExpectedResult: `{"side":"side"}`,
 			},
 			{
 				Schema: schema, Query: objectQuery, Variables: map[string]any{"v": map[string]any{"values": []any{1, "bad"}}},
-				ExpectedErrors: variableError("Variable \"v\" has invalid value at \"v.values[1]\".\nExpected type \"Int\", found string."),
+				ExpectedErrors: []*gqlerrors.QueryError{{Message: `"value" of type "Input!": "values" of type "[Int!]!": could not unmarshal "bad" (string) into int32: incompatible type: string`}},
+				ExpectedResult: `{"side":"side"}`,
 			},
 		})
-		if calls := r.calls.Load(); calls != 0 {
-			t.Fatalf("expected no resolver calls, got %d", calls)
+		// Digits fork: the sibling field runs in the seven Int packing-error cases.
+		if calls := r.calls.Load(); calls != 7 {
+			t.Fatalf("expected seven sibling resolver calls, got %d", calls)
 		}
 	})
 
@@ -8030,11 +8038,11 @@ func TestVariableCoercion_SelectedOperation(t *testing.T) {
 			Variables: map[string]any{"v": "ok"}, ExpectedResult: `{"string":"ok"}`,
 		},
 		{
-			Schema: schema, Query: query, OperationName: "Number",
-			Variables: map[string]any{"v": "bad"},
+			Schema: schema, Query: query, OperationName: "Text",
+			Variables: map[string]any{"v": 42},
 			ExpectedErrors: []*gqlerrors.QueryError{{
-				Message:   "Variable \"v\" has invalid value.\nExpected type \"Int\", found string.",
-				Locations: []gqlerrors.Location{{Line: 1, Column: 14}},
+				Message:   "Variable \"v\" has invalid value.\nExpected type \"String\", found int.",
+				Locations: []gqlerrors.Location{{Line: 2, Column: 14}},
 				Rule:      "VariablesOfCorrectType",
 			}},
 		},
@@ -8045,16 +8053,17 @@ func TestVariableCoercion_SelectedOperation(t *testing.T) {
 }
 
 func TestVariableCoercion_ScalarErrorLimit(t *testing.T) {
-	r := &scalarVariableResolver{}
-	schema := graphql.MustParseSchema(`type Query { list(value: [Int!]!): [Int!]! }`, r)
+	// Digits fork: use String to exercise the runtime scalar validation limit.
+	r := &variableValidationLimitResolver{}
+	schema := graphql.MustParseSchema(`type Query { stringList(input: [String!]): String! }`, r)
 	values := make([]any, 21)
 	for i := range values {
-		values[i] = "invalid"
+		values[i] = 42
 	}
 	expectedErrors := make([]*gqlerrors.QueryError, 0, 21)
 	for i := range 20 {
 		expectedErrors = append(expectedErrors, &gqlerrors.QueryError{
-			Message:   fmt.Sprintf("Variable \"v\" has invalid value at \"v[%d]\".\nExpected type \"Int\", found string.", i),
+			Message:   fmt.Sprintf("Variable \"v\" has invalid value at \"v[%d]\".\nExpected type \"String\", found int.", i),
 			Locations: []gqlerrors.Location{{Line: 1, Column: 7}},
 			Rule:      "VariablesOfCorrectType",
 		})
@@ -8066,13 +8075,10 @@ func TestVariableCoercion_ScalarErrorLimit(t *testing.T) {
 	})
 	gqltesting.RunTest(t, &gqltesting.Test{
 		Schema:         schema,
-		Query:          `query($v: [Int!]!) { list(value: $v) }`,
+		Query:          `query($v: [String!]) { stringList(input: $v) }`,
 		Variables:      map[string]any{"v": values},
 		ExpectedErrors: expectedErrors,
 	})
-	if calls := r.calls.Load(); calls != 0 {
-		t.Fatalf("expected no resolver calls, got %d", calls)
-	}
 }
 
 type interfaceInheritanceIntrospectionObj struct {
