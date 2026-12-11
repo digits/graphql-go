@@ -40,7 +40,8 @@ func (s *Schema) subscribe(ctx context.Context, queryString string, operationNam
 	}
 
 	validationFinish := s.validationTracer.TraceValidation(ctx)
-	errs := validation.ValidateForOperation(s.schema, doc, variables, s.maxDepth, s.overlapPairLimit, s.validateDeprecated, operationName)
+	// Digits fork: apply the same resolver-bound variable validation as Exec.
+	errs := validation.ValidateResolved(res, doc, variables, s.maxDepth, s.overlapPairLimit, s.validateDeprecated, operationName)
 	validationFinish(errs)
 	if len(errs) != 0 {
 		return sendAndReturnClosed(&Response{Errors: errs})

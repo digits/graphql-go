@@ -444,7 +444,8 @@ func (s *Schema) ValidateWithVariables(queryString string, variables map[string]
 		return []*errors.QueryError{errors.Errorf("executable document must contain at least one operation")}
 	}
 
-	return validation.Validate(s.schema, doc, variables, s.maxDepth, s.overlapPairLimit, s.validateDeprecated)
+	// Digits fork: validate variables against this schema instance's resolver bindings.
+	return validation.ValidateResolved(s.res, doc, variables, s.maxDepth, s.overlapPairLimit, s.validateDeprecated, "")
 }
 
 // Exec executes the given query with the schema's resolver. It panics if the schema was created
@@ -467,7 +468,8 @@ func (s *Schema) exec(ctx context.Context, queryString string, operationName str
 	}
 
 	validationFinish := s.validationTracer.TraceValidation(ctx)
-	errs := validation.ValidateForOperation(s.schema, doc, variables, s.maxDepth, s.overlapPairLimit, s.validateDeprecated, operationName)
+	// Digits fork: use the executing resolver's input bindings for variable validation.
+	errs := validation.ValidateResolved(res, doc, variables, s.maxDepth, s.overlapPairLimit, s.validateDeprecated, operationName)
 	validationFinish(errs)
 	if len(errs) != 0 {
 		return &Response{Errors: errs}

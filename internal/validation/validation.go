@@ -272,6 +272,11 @@ func validateValue(c *opContext, v *ast.InputValueDefinition, val any, t ast.Typ
 	if path != v.Name.Name {
 		at = fmt.Sprintf(" at %q", path)
 	}
+	// Digits fork: consult bound scalar decoders before applying the built-in rules. See variable_bindings.go.
+	val, t, handled := resolveRuntimeInput(c, v, val, t, at)
+	if handled {
+		return
+	}
 	switch t := t.(type) {
 	case *ast.NonNull:
 		if val == nil {
